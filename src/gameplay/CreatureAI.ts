@@ -1,0 +1,370 @@
+// Layered Enemy/Wildlife AI: 8Hz Blackboard Perception -> Hierarchical FSM + Hysteresis + Steering (game-ai)
+import * as THREE from "three/webgpu";
+import type * as RAPIER_TYPES from "@dimforge/rapier3d-compat";
+import type { RapierModule } from "../physics/rapier";
+import { GROUP_BUILDING, GROUP_TERRAIN, packCollisionGroups } from "../physics/PhysicsWorld";
+import { CREATURES, CreatureDef } from "../shared/gameData";
+import { ZoneStreamer } from "../world/ZoneStreamer";
+
+export enum AIState {
+  Idle = 0,
+  Alert = 1,
+  Chase = 2,
+  Telegraph = 3,
+  Recover = 4,
+  Staggered = 5,
+  Flee = 6,
+}
+
+export interface AIBlackboard {
+  canSeePlayer: boolean;
+  distSq: number;
+  lastKnownPos: { x: number; y: number; z: number } | null;
+  reactionDelay: number;
+  stateTime: number;
+  stuckTimer: number;
+  lastPosSample: { x: number; z: number };
+}
+
+export interface ActiveCreature {
+  netId: number;
+  def: CreatureDef;
+  stars: 0 | 1 | 2;
+  hp: number;
+  maxHp: number;
+  pos: { x: number; y: number; z: number };
+  yawRad: number;
+  state: AIState;
+  staggerTimer: number;
+  attackCooldown: number;
+  telegraphDuration: number;
+  homePos: { x: number; y: number; z: number };
+  wanderTarget: { x: number; z: number } | null;
+  bb: AIBlackboard;
+  mesh: THREE.Group;
+  onAttackLand?: (c: ActiveCreature) => void;
+}
+
+const LOS_MASK = packCollisionGroups(0xffff, GROUP_TERRAIN | GROUP_BUILDING);
+
+export class CreatureManager {
+  public creatures = new Map<number, ActiveCreature>();
+  private perceptionAccum = 0;
+  private spawnSyncAccum = 0;
+  private nextNetId = 500000;
+
+  constructor(
+    private R: RapierModule,
+    private world: RAPIER_TYPES.World,
+    private scene: THREE.Scene,
+    private streamer: ZoneStreamer
+  ) {}
+
+  public spawnCreature(
+    creatureId: string,
+    pos: { x: number; y: number; z: number },
+    stars: 0 | 1 | 2 = 0,
+    forcedNetId?: number
+  ): ActiveCreature | null {
+    const def = CREATURES[creatureId];
+    if (!def) return null;
+    const netId = forcedNetId ?? this.nextNetId++;
+    if (this.creatures.has(netId)) return this.creatures.get(netId)!;
+
+    const starHpMult = stars === 2 ? 2.0 : stars === 1 ? 1.5 : 1.0;
+    const maxHp = Math.round(def.hp * starHpMult);
+
+    const grp = new THREE.Group();
+    const mat = new THREE.MeshStandardMaterial({
+      color: def.color,
+      roughness: 0.78,
+    });
+    const body = new THREE.Mesh(
+      new THREE.BoxGeometry(0.9 * def.scale, 0.9 * def.scale, 1.2 * def.scale),
+      mat
+    );
+    body.position.y = 0.65 * def.scale;
+    body.castShadow = true;
+    grp.add(body);
+
+    const head = new THREE.Mesh(
+      new THREE.BoxGeometry(0.55 * def.scale, 0.5 * def.scale, 0.55 * def.scale),
+      mat
+    );
+    head.position.set(0, 1.05 * def.scale, -0.65 * def.scale);
+    head.castShadow = true;
+    grp.add(head);
+
+    if (stars > 0) {
+      const starBadge = new THREE.Mesh(
+        new THREE.OctahedronGeometry(0.2 * def.scale, 0),
+        new THREE.MeshBasicMaterial({ color: stars === 2 ? 0xff4560 : 0xffd145 })
+      );
+      starBadge.position.set(0, 1.65 * def.scale, 0);
+      grp.add(starBadge);
+    }
+
+    grp.position.set(pos.x, pos.y, pos.z);
+    this.scene.add(grp);
+
+    const creature: ActiveCreature = {
+      netId,
+      def,
+      stars,
+      hp: maxHp,
+      maxHp,
+      pos: { ...pos },
+      yawRad: 0,
+      state: AIState.Idle,
+      staggerTimer: 0,
+      attackCooldown: 0,
+      telegraphDuration: 0.55,
+      homePos: { ...pos },
+      wanderTarget: null,
+      bb: {
+        canSeePlayer: false,
+        distSq: 9999,
+        lastKnownPos: null,
+        reactionDelay: 0.25,
+        stateTime: 0,
+        stuckTimer: 0,
+        lastPosSample: { x: pos.x, z: pos.z },
+      },
+      mesh: grp,
+    };
+
+    this.creatures.set(netId, creature);
+    return creature;
+  }
+
+  public removeCreature(netId: number): void {
+    const c = this.creatures.get(netId);
+    if (!c) return;
+    this.scene.remove(c.mesh);
+    this.creatures.delete(netId);
+  }
+
+  public staggerCreature(netId: number, durationSec = 1.5): void {
+    const c = this.creatures.get(netId);
+    if (!c) return;
+    c.state = AIState.Staggered;
+    c.staggerTimer = durationSec;
+    c.bb.stateTime = 0;
+  }
+
+  private transitionState(c: ActiveCreature, next: AIState): void {
+    if (c.state === next) return;
+    c.state = next;
+    c.bb.stateTime = 0;
+  }
+
+  public step(
+    dt: number,
+    playerPos: { x: number; y: number; z: number },
+    playerSneaking: boolean,
+    firePositions: Array<{ x: number; z: number }>,
+    isNight: boolean,
+    onAttackPlayer: (c: ActiveCreature, damage: number) => void
+  ): void {
+    // Spawn creatures from active detail zones
+    this.spawnSyncAccum += dt;
+    if (this.spawnSyncAccum >= 1.5) {
+      this.spawnSyncAccum = 0;
+      for (const chunk of this.streamer.getAllDetailChunks()) {
+        if (!chunk.placements) continue;
+        for (const sp of chunk.placements.spawns) {
+          if (this.creatures.size >= 36) break;
+          if (this.creatures.has(sp.zdoId)) continue;
+          const dist = Math.hypot(sp.x - playerPos.x, sp.z - playerPos.z);
+          if (dist > 95 || dist < 16) continue;
+          const stars = isNight && sp.stars === 0 && (sp.zdoId % 3 === 0) ? 1 : sp.stars;
+          this.spawnCreature(sp.creatureId, { x: sp.x, y: sp.y, z: sp.z }, stars, sp.zdoId);
+        }
+      }
+    }
+
+    // 1. Perception Sensor (8 Hz = every 0.125s)
+    this.perceptionAccum += dt;
+    const runPerception = this.perceptionAccum >= 0.125;
+    if (runPerception) this.perceptionAccum %= 0.125;
+
+    for (const c of [...this.creatures.values()]) {
+      const distPlayer = Math.hypot(playerPos.x - c.pos.x, playerPos.z - c.pos.z);
+      if (distPlayer > 140) {
+        this.removeCreature(c.netId);
+        continue;
+      }
+
+      if (runPerception) {
+        const dx = playerPos.x - c.pos.x;
+        const dz = playerPos.z - c.pos.z;
+        const d2 = dx * dx + dz * dz;
+        c.bb.distSq = d2;
+        const detectRange = c.def.aggroRange * (playerSneaking ? 0.55 : 1.0);
+
+        let sees = false;
+        if (d2 <= detectRange * detectRange) {
+          // Raycast to player chest to avoid seeing through walls/terrain
+          const dist = Math.max(0.1, Math.sqrt(d2));
+          const hit = this.world.castRay(
+            new this.R.Ray(
+              { x: c.pos.x, y: c.pos.y + 1.1, z: c.pos.z },
+              { x: dx / dist, y: (playerPos.y + 1.1 - (c.pos.y + 1.1)) / dist, z: dz / dist }
+            ),
+            dist - 0.5,
+            true,
+            undefined,
+            LOS_MASK
+          );
+          sees = !hit;
+        }
+        c.bb.canSeePlayer = sees;
+        if (sees) {
+          c.bb.lastKnownPos = { ...playerPos };
+        }
+      }
+
+      // Check fire fear
+      let nearFire = false;
+      if (c.def.fearsFire) {
+        for (const f of firePositions) {
+          if (Math.hypot(f.x - c.pos.x, f.z - c.pos.z) < 6.5) {
+            nearFire = true;
+            break;
+          }
+        }
+      }
+
+      // 2. Hierarchical FSM Decisions
+      c.bb.stateTime += dt;
+      c.attackCooldown = Math.max(0, c.attackCooldown - dt);
+
+      if (c.state === AIState.Staggered) {
+        c.staggerTimer -= dt;
+        if (c.staggerTimer <= 0) {
+          this.transitionState(c, AIState.Chase);
+        }
+        c.mesh.position.set(c.pos.x, c.pos.y, c.pos.z);
+        c.mesh.rotation.y = c.yawRad + Math.sin(c.bb.stateTime * 24) * 0.25;
+        continue;
+      }
+
+      if (nearFire) {
+        this.transitionState(c, AIState.Flee);
+      }
+
+      const dist = Math.sqrt(c.bb.distSq);
+      const attackRange = 1.9 + c.def.scale * 0.6;
+
+      switch (c.state) {
+        case AIState.Idle:
+          if (c.bb.canSeePlayer && c.bb.stateTime > 0.3) {
+            this.transitionState(c, c.def.hostile ? AIState.Alert : AIState.Flee);
+          } else {
+            // Gentle wander
+            if (!c.wanderTarget || Math.hypot(c.wanderTarget.x - c.pos.x, c.wanderTarget.z - c.pos.z) < 1.2) {
+              const ang = ((c.netId * 137 + Math.floor(c.bb.stateTime)) % 628) / 100;
+              c.wanderTarget = {
+                x: c.homePos.x + Math.cos(ang) * 7,
+                z: c.homePos.z + Math.sin(ang) * 7,
+              };
+            }
+            this.steerToward(c, c.wanderTarget.x, c.wanderTarget.z, c.def.speed * 0.35, dt);
+          }
+          break;
+
+        case AIState.Alert:
+          if (c.bb.stateTime >= c.bb.reactionDelay) {
+            this.transitionState(c, AIState.Chase);
+          }
+          break;
+
+        case AIState.Chase:
+          if (dist > c.def.giveUpRange && c.bb.stateTime > 0.5) {
+            this.transitionState(c, AIState.Idle);
+          } else if (dist <= attackRange && c.attackCooldown <= 0) {
+            this.transitionState(c, AIState.Telegraph);
+          } else if (c.bb.lastKnownPos) {
+            this.steerToward(c, c.bb.lastKnownPos.x, c.bb.lastKnownPos.z, c.def.speed, dt);
+          }
+          break;
+
+        case AIState.Telegraph:
+          // Face player while winding up melee strike so player can read & parry!
+          c.yawRad = Math.atan2(-(playerPos.x - c.pos.x), -(playerPos.z - c.pos.z));
+          if (c.bb.stateTime >= c.telegraphDuration) {
+            if (dist <= attackRange + 0.9) {
+              const starDmgMult = c.stars === 2 ? 1.6 : c.stars === 1 ? 1.3 : 1.0;
+              onAttackPlayer(c, Math.round(c.def.damage * starDmgMult));
+            }
+            c.attackCooldown = 1.45;
+            this.transitionState(c, AIState.Recover);
+          }
+          break;
+
+        case AIState.Recover:
+          if (c.bb.stateTime >= 0.45) {
+            this.transitionState(c, AIState.Chase);
+          }
+          break;
+
+        case AIState.Flee: {
+          const fx = c.pos.x - playerPos.x;
+          const fz = c.pos.z - playerPos.z;
+          const fl = Math.max(0.1, Math.hypot(fx, fz));
+          this.steerToward(
+            c,
+            c.pos.x + (fx / fl) * 14,
+            c.pos.z + (fz / fl) * 14,
+            c.def.speed * 1.15,
+            dt
+          );
+          if (dist > c.def.giveUpRange + 4 && !nearFire) {
+            this.transitionState(c, AIState.Idle);
+          }
+          break;
+        }
+      }
+
+      // Stuck detection every 2s
+      c.bb.stuckTimer += dt;
+      if (c.bb.stuckTimer >= 2.0) {
+        c.bb.stuckTimer = 0;
+        const moved = Math.hypot(c.pos.x - c.bb.lastPosSample.x, c.pos.z - c.bb.lastPosSample.z);
+        c.bb.lastPosSample = { x: c.pos.x, z: c.pos.z };
+        if (moved < 0.4 && c.state === AIState.Chase) {
+          c.wanderTarget = null;
+          c.pos.x += (Math.random() - 0.5) * 1.5;
+          c.pos.z += (Math.random() - 0.5) * 1.5;
+        }
+      }
+
+      c.mesh.position.set(c.pos.x, c.pos.y, c.pos.z);
+      c.mesh.rotation.y = c.yawRad;
+      // Telegraph visual windup lean
+      c.mesh.rotation.x = c.state === AIState.Telegraph ? -0.32 : 0;
+    }
+  }
+
+  private steerToward(
+    c: ActiveCreature,
+    tx: number,
+    tz: number,
+    speed: number,
+    dt: number
+  ): void {
+    const dx = tx - c.pos.x;
+    const dz = tz - c.pos.z;
+    const dist = Math.hypot(dx, dz);
+    if (dist < 0.15) return;
+
+    const nx = dx / dist;
+    const nz = dz / dist;
+    c.pos.x += nx * speed * dt;
+    c.pos.z += nz * speed * dt;
+
+    const [groundY] = this.streamer.sampler.sampleBiomeAndHeight(c.pos.x, c.pos.z);
+    c.pos.y = c.def.biome === 5 ? 0 : groundY;
+    c.yawRad = Math.atan2(-nx, -nz);
+  }
+}

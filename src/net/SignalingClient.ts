@@ -1,0 +1,113 @@
+// Lightweight WebSocket signaling client (WebRTC.md §2)
+
+export type SignalingMessage =
+  | {
+      type: "ROOM_CREATED";
+      roomCode: string;
+      peerId: number;
+      hostId: number;
+      worldSeed: string;
+      iceServers: RTCIceServer[];
+    }
+  | {
+      type: "ROOM_JOINED";
+      roomCode: string;
+      peerId: number;
+      hostId: number;
+      worldSeed: string;
+      iceServers: RTCIceServer[];
+    }
+  | { type: "PEER_JOINED"; peerId: number; playerName: string }
+  | { type: "PEER_LEFT"; peerId: number; reason: string }
+  | { type: "SIGNAL_OFFER"; fromPeerId: number; targetPeerId: number; sdp: RTCSessionDescriptionInit }
+  | { type: "SIGNAL_ANSWER"; fromPeerId: number; targetPeerId: number; sdp: RTCSessionDescriptionInit }
+  | { type: "SIGNAL_ICE"; fromPeerId: number; targetPeerId: number; candidate: RTCIceCandidateInit }
+  | { type: "HOST_MIGRATE"; newHostPeerId: number; peerIds: number[] }
+  | { type: "PONG" }
+  | { type: "ERROR"; code: string };
+
+export function defaultSignalingUrl(): string {
+  const envUrl = (import.meta as unknown as { env?: Record<string, string> }).env?.VITE_SIGNALING_URL;
+  if (envUrl) return envUrl;
+  if (typeof window !== "undefined") {
+    const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+    return `${proto}//${window.location.host}/ws`;
+  }
+  return "ws://127.0.0.1:8080";
+}
+
+export class SignalingClient {
+  private ws: WebSocket | null = null;
+  private keepaliveTimer: number | null = null;
+  public onMessage: ((msg: SignalingMessage) => void) | null = null;
+  public onClose: (() => void) | null = null;
+
+  public async connect(url = defaultSignalingUrl()): Promise<void> {
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) return;
+
+    await new Promise<void>((resolve, reject) => {
+      const ws = new WebSocket(url);
+      this.ws = ws;
+
+      const onOpen = () => {
+        cleanup();
+        this.startKeepalive();
+        resolve();
+      };
+      const onError = () => {
+        cleanup();
+        reject(new Error(`Unable to connect to signaling server at ${url}`));
+      };
+      const cleanup = () => {
+        ws.removeEventListener("open", onOpen);
+        ws.removeEventListener("error", onError);
+      };
+      ws.addEventListener("open", onOpen);
+      ws.addEventListener("error", onError);
+
+      ws.addEventListener("message", (ev) => {
+        try {
+          const parsed = JSON.parse(String(ev.data)) as SignalingMessage;
+          this.onMessage?.(parsed);
+        } catch {
+          // Ignore malformed JSON frames
+        }
+      });
+
+      ws.addEventListener("close", () => {
+        this.stopKeepalive();
+        this.onClose?.();
+      });
+    });
+  }
+
+  public send(payload: Record<string, unknown>): void {
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.ws.send(JSON.stringify(payload));
+    }
+  }
+
+  private startKeepalive(): void {
+    this.stopKeepalive();
+    if (typeof window !== "undefined") {
+      this.keepaliveTimer = window.setInterval(() => {
+        this.send({ type: "PING" });
+      }, 25000);
+    }
+  }
+
+  private stopKeepalive(): void {
+    if (this.keepaliveTimer !== null && typeof window !== "undefined") {
+      window.clearInterval(this.keepaliveTimer);
+      this.keepaliveTimer = null;
+    }
+  }
+
+  public close(): void {
+    this.stopKeepalive();
+    if (this.ws) {
+      this.ws.close();
+      this.ws = null;
+    }
+  }
+}

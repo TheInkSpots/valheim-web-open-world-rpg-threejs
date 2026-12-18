@@ -1,0 +1,757 @@
+// Structural Integrity Max-Heap Graph + Building Snapping, Workbenches, Portals & Ship Placement (Tech_spec Part 3 §1)
+import * as THREE from "three/webgpu";
+import type * as RAPIER_TYPES from "@dimforge/rapier3d-compat";
+import type { RapierModule } from "../physics/rapier";
+import {
+  GROUP_BUILDING,
+  GROUP_ENEMY,
+  GROUP_PLAYER,
+  GROUP_PROJECTILE,
+  GROUP_SHIP,
+  GROUP_SMOKE,
+  GROUP_TERRAIN,
+  GROUP_TREE_ORE,
+  packCollisionGroups,
+} from "../physics/PhysicsWorld";
+import {
+  BUILD_PIECES,
+  BUILD_PIECE_BY_TYPE_ID,
+  BuildPieceDef,
+  MaterialTier,
+} from "../shared/gameData";
+import { GameTextureSet } from "../engine/TextureFactory";
+import { createBuildGhostMaterial } from "../materials/FoliageMaterial";
+import { SHIP_CONFIGS, ShipBuoyancyController, ShipKind } from "../physics/ShipBuoyancy";
+import { SmokeSimulationManager } from "../physics/SmokeSimulation";
+import { ChestContainerState } from "./InventoryAndCrafting";
+
+export interface MaterialSpec {
+  maxSupport: number;
+  minSupport: number;
+  verticalLoss: number;
+  horizontalLoss: number;
+}
+
+export const MATERIAL_SPECS: Record<MaterialTier, MaterialSpec> = {
+  [MaterialTier.Wood]: { maxSupport: 100, minSupport: 10, verticalLoss: 0.125, horizontalLoss: 0.2 },
+  [MaterialTier.CoreWood]: { maxSupport: 140, minSupport: 10, verticalLoss: 0.1, horizontalLoss: 0.167 },
+  [MaterialTier.Stone]: { maxSupport: 1000, minSupport: 100, verticalLoss: 0.125, horizontalLoss: 1.0 },
+  [MaterialTier.WoodIron]: { maxSupport: 1500, minSupport: 20, verticalLoss: 0.077, horizontalLoss: 0.077 },
+  [MaterialTier.BlackMarble]: { maxSupport: 1500, minSupport: 100, verticalLoss: 0.1, horizontalLoss: 0.5 },
+};
+
+export interface BuildNode {
+  zdoId: number;
+  tier: MaterialTier;
+  pos: { x: number; y: number; z: number };
+  isGrounded: boolean;
+  support: number;
+  neighbors: Set<number>;
+  collapseTimer: number; // -1 = stable, >= 0 = seconds until crumble
+}
+
+class BinaryMaxHeap<T> {
+  private items: T[] = [];
+  constructor(private score: (item: T) => number) {}
+  get size(): number {
+    return this.items.length;
+  }
+  push(item: T): void {
+    this.items.push(item);
+    let idx = this.items.length - 1;
+    while (idx > 0) {
+      const parent = (idx - 1) >> 1;
+      if (this.score(this.items[idx]) <= this.score(this.items[parent])) break;
+      [this.items[idx], this.items[parent]] = [this.items[parent], this.items[idx]];
+      idx = parent;
+    }
+  }
+  pop(): T | undefined {
+    if (this.items.length === 0) return undefined;
+    const top = this.items[0];
+    const last = this.items.pop()!;
+    if (this.items.length > 0) {
+      this.items[0] = last;
+      let idx = 0;
+      const n = this.items.length;
+      while (true) {
+        const l = idx * 2 + 1;
+        const r = l + 1;
+        let best = idx;
+        if (l < n && this.score(this.items[l]) > this.score(this.items[best])) best = l;
+        if (r < n && this.score(this.items[r]) > this.score(this.items[best])) best = r;
+        if (best === idx) break;
+        [this.items[idx], this.items[best]] = [this.items[best], this.items[idx]];
+        idx = best;
+      }
+    }
+    return top;
+  }
+}
+
+export class StructuralIntegrityGraph {
+  private nodes = new Map<number, BuildNode>();
+
+  public getNode(zdoId: number): BuildNode | undefined {
+    return this.nodes.get(zdoId);
+  }
+
+  public getAllNodes(): IterableIterator<BuildNode> {
+    return this.nodes.values();
+  }
+
+  public addNode(node: BuildNode, neighborIds: number[]): number[] {
+    this.nodes.set(node.zdoId, node);
+    for (const nId of neighborIds) {
+      const neighbor = this.nodes.get(nId);
+      if (!neighbor) continue;
+      node.neighbors.add(nId);
+      neighbor.neighbors.add(node.zdoId);
+    }
+    return this.recomputeComponent(node.zdoId);
+  }
+
+  public removeNode(zdoId: number): number[] {
+    const target = this.nodes.get(zdoId);
+    if (!target) return [];
+
+    const affectedSeeds: number[] = [];
+    for (const nId of target.neighbors) {
+      const neighbor = this.nodes.get(nId);
+      if (neighbor) {
+        neighbor.neighbors.delete(zdoId);
+        affectedSeeds.push(nId);
+      }
+    }
+    this.nodes.delete(zdoId);
+
+    const unstable: number[] = [];
+    const visitedGlobal = new Set<number>();
+    for (const seedId of affectedSeeds) {
+      if (!visitedGlobal.has(seedId)) {
+        unstable.push(...this.recomputeComponent(seedId, visitedGlobal));
+      }
+    }
+    return unstable;
+  }
+
+  public stepCollapseTimers(dt: number): number[] {
+    const collapsed: number[] = [];
+    for (const node of this.nodes.values()) {
+      if (node.collapseTimer >= 0) {
+        node.collapseTimer -= dt;
+        if (node.collapseTimer <= 0) {
+          collapsed.push(node.zdoId);
+        }
+      }
+    }
+    return collapsed;
+  }
+
+  public static stabilityColorHex(node: BuildNode): number {
+    if (node.isGrounded) return 0x3a9cff; // Blue
+    const spec = MATERIAL_SPECS[node.tier];
+    const ratio = (node.support - spec.minSupport) / Math.max(1, spec.maxSupport - spec.minSupport);
+    if (ratio >= 0.72) return 0x45c445; // Green
+    if (ratio >= 0.45) return 0xe3cf3b; // Yellow
+    if (ratio >= 0.18) return 0xeb8423; // Orange
+    return 0xb82222; // Dark Red
+  }
+
+  private recomputeComponent(startId: number, visitedGlobal?: Set<number>): number[] {
+    const component: BuildNode[] = [];
+    const seen = new Set<number>([startId]);
+    const bfsQueue = [startId];
+
+    while (bfsQueue.length > 0) {
+      const id = bfsQueue.pop()!;
+      const node = this.nodes.get(id);
+      if (!node) continue;
+      component.push(node);
+      visitedGlobal?.add(id);
+
+      for (const nId of node.neighbors) {
+        if (!seen.has(nId)) {
+          seen.add(nId);
+          bfsQueue.push(nId);
+        }
+      }
+    }
+
+    const pq = new BinaryMaxHeap<BuildNode>((n) => n.support);
+    for (const node of component) {
+      if (node.isGrounded) {
+        node.support = MATERIAL_SPECS[node.tier].maxSupport;
+        pq.push(node);
+      } else {
+        node.support = 0;
+      }
+    }
+
+    while (pq.size > 0) {
+      const u = pq.pop()!;
+      for (const vId of u.neighbors) {
+        const v = this.nodes.get(vId);
+        if (!v || v.isGrounded) continue;
+
+        const matV = MATERIAL_SPECS[v.tier];
+        const dy = v.pos.y - u.pos.y;
+        const horizDist = Math.hypot(v.pos.x - u.pos.x, v.pos.z - u.pos.z);
+
+        const isVerticalLoad = dy > 0 && dy >= horizDist * 0.75;
+        const loss = isVerticalLoad ? matV.verticalLoss : matV.horizontalLoss;
+        const transferred = Math.min(matV.maxSupport, u.support * (1.0 - loss));
+
+        if (transferred > v.support + 0.01) {
+          v.support = transferred;
+          pq.push(v);
+        }
+      }
+    }
+
+    const newlyUnstable: number[] = [];
+    for (const node of component) {
+      const minReq = MATERIAL_SPECS[node.tier].minSupport;
+      if (node.support < minReq) {
+        if (node.collapseTimer < 0) {
+          node.collapseTimer = 0.8 + Math.random() * 1.4;
+        }
+        newlyUnstable.push(node.zdoId);
+      } else {
+        node.collapseTimer = -1;
+      }
+    }
+    return newlyUnstable;
+  }
+}
+
+export interface PlacedBuildingZdo {
+  zdoId: number;
+  pieceTypeId: number;
+  pos: { x: number; y: number; z: number };
+  rotStep: number;
+  hp: number;
+  stability: number;
+  portalTag?: string;
+  fireLit?: boolean;
+  fireSmothered?: boolean;
+  collider: RAPIER_TYPES.Collider;
+  mesh: THREE.Mesh;
+  fireLight?: THREE.PointLight;
+}
+
+export interface ActiveShipZdo {
+  zdoId: number;
+  kind: ShipKind;
+  body: RAPIER_TYPES.RigidBody;
+  controller: ShipBuoyancyController;
+  mesh: THREE.Group;
+  cargo: ChestContainerState;
+}
+
+export class BuildingSystem {
+  public graph = new StructuralIntegrityGraph();
+  public buildings = new Map<number, PlacedBuildingZdo>();
+  public chests = new Map<number, ChestContainerState>();
+  public ships = new Map<number, ActiveShipZdo>();
+  public nextZdoId = 100000;
+
+  public selectedPiece: BuildPieceDef = BUILD_PIECES[0]; // Workbench
+  public rotStep = 0; // 0..15 (22.5 deg steps)
+  public ghostHandle = createBuildGhostMaterial();
+  public ghostMesh: THREE.Mesh;
+  private smokeAccum = 0;
+  private smotherCheckAccum = 0;
+
+  constructor(
+    private R: RapierModule,
+    private world: RAPIER_TYPES.World,
+    private scene: THREE.Scene,
+    private textures: GameTextureSet,
+    private smokeSim: SmokeSimulationManager,
+    private sampleGroundY?: (wx: number, wz: number) => number
+  ) {
+    this.ghostMesh = new THREE.Mesh(
+      new THREE.BoxGeometry(1, 1, 1),
+      this.ghostHandle.material
+    );
+    this.ghostMesh.visible = false;
+    this.scene.add(this.ghostMesh);
+  }
+
+  public rotatePiece(delta: number): void {
+    this.rotStep = (this.rotStep + delta + 16) % 16;
+  }
+
+  public getNearbyStations(x: number, y: number, z: number): Set<"workbench" | "forge" | "campfire" | "cauldron" | "artisan" | "galdr" | "hand"> {
+    const out = new Set<"workbench" | "forge" | "campfire" | "cauldron" | "artisan" | "galdr" | "hand">(["hand"]);
+    for (const b of this.buildings.values()) {
+      const def = BUILD_PIECE_BY_TYPE_ID.get(b.pieceTypeId);
+      if (!def) continue;
+      const dist = Math.hypot(b.pos.x - x, b.pos.y - y, b.pos.z - z);
+      if (def.isWorkbench && dist <= 20) out.add("workbench");
+      if (def.isForge && dist <= 12) out.add("forge");
+      if (def.isCauldron && dist <= 12) out.add("cauldron");
+      if (def.isFire && !b.fireSmothered && dist <= 10) out.add("campfire");
+    }
+    return out;
+  }
+
+  public getNearbyChests(x: number, y: number, z: number): ChestContainerState[] {
+    const res: ChestContainerState[] = [];
+    for (const b of this.buildings.values()) {
+      const def = BUILD_PIECE_BY_TYPE_ID.get(b.pieceTypeId);
+      if (!def?.isChest) continue;
+      if (Math.hypot(b.pos.x - x, b.pos.y - y, b.pos.z - z) <= 8.0) {
+        const chest = this.chests.get(b.zdoId);
+        if (chest) res.push(chest);
+      }
+    }
+    return res;
+  }
+
+  public computePlacementPreview(
+    origin: { x: number; y: number; z: number },
+    dir: { x: number; y: number; z: number },
+    sampleGroundY: (wx: number, wz: number) => number,
+    oceanYAt: (wx: number, wz: number) => number
+  ): {
+    pos: { x: number; y: number; z: number };
+    rotRad: number;
+    valid: boolean;
+    reason?: string;
+  } {
+    const def = this.selectedPiece;
+    const rotRad = (this.rotStep * Math.PI) / 8;
+
+    const hit = this.world.castRay(
+      new this.R.Ray(origin, dir),
+      10.0,
+      true,
+      undefined,
+      packCollisionGroups(0xffff, GROUP_TERRAIN | GROUP_BUILDING)
+    );
+
+    let px = origin.x + dir.x * 4.5;
+    let pz = origin.z + dir.z * 4.5;
+    let py = sampleGroundY(px, pz) + def.size[1] * 0.5;
+
+    if (hit) {
+      px = origin.x + dir.x * hit.timeOfImpact;
+      py = origin.y + dir.y * hit.timeOfImpact + def.size[1] * 0.5;
+      pz = origin.z + dir.z * hit.timeOfImpact;
+
+      // Contextual edge/corner snap to nearest building piece within 2.4m
+      let bestDist = 2.4;
+      let snapPos: { x: number; y: number; z: number } | null = null;
+      for (const b of this.buildings.values()) {
+        const bDef = BUILD_PIECE_BY_TYPE_ID.get(b.pieceTypeId);
+        if (!bDef) continue;
+        const d = Math.hypot(b.pos.x - px, b.pos.y - py, b.pos.z - pz);
+        if (d < bestDist) {
+          bestDist = d;
+          const dx = px - b.pos.x;
+          const dz = pz - b.pos.z;
+          const dy = py - b.pos.y;
+          const snapStepX = (bDef.size[0] + def.size[0]) * 0.5;
+          const snapStepZ = (bDef.size[2] + def.size[2]) * 0.5;
+          const snapStepY = (bDef.size[1] + def.size[1]) * 0.5;
+
+          if (Math.abs(dy) > bDef.size[1] * 0.48) {
+            snapPos = {
+              x: b.pos.x,
+              y: b.pos.y + Math.sign(dy) * snapStepY,
+              z: b.pos.z,
+            };
+          } else if (Math.abs(dx) >= Math.abs(dz)) {
+            snapPos = {
+              x: b.pos.x + Math.sign(dx || 1) * snapStepX,
+              y: b.pos.y + (def.size[1] - bDef.size[1]) * 0.5,
+              z: b.pos.z,
+            };
+          } else {
+            snapPos = {
+              x: b.pos.x,
+              y: b.pos.y + (def.size[1] - bDef.size[1]) * 0.5,
+              z: b.pos.z + Math.sign(dz || 1) * snapStepZ,
+            };
+          }
+        }
+      }
+      if (snapPos) {
+        px = snapPos.x;
+        py = snapPos.y;
+        pz = snapPos.z;
+      }
+    }
+
+    if (def.isShip) {
+      const wy = oceanYAt(px, pz);
+      const groundH = sampleGroundY(px, pz);
+      py = Math.max(wy + 0.35, groundH + 0.5);
+      const stations = this.getNearbyStations(origin.x, origin.y, origin.z);
+      const valid = wy > groundH + 0.4 && (!def.requiresStation || stations.has("workbench"));
+      return {
+        pos: { x: px, y: py, z: pz },
+        rotRad,
+        valid,
+        reason: valid ? undefined : "Must place ship in water near a Workbench",
+      };
+    }
+
+    const stations = this.getNearbyStations(px, py, pz);
+    if (def.requiresStation === "workbench" && !stations.has("workbench")) {
+      return {
+        pos: { x: px, y: py, z: pz },
+        rotRad,
+        valid: false,
+        reason: "Requires Workbench within 20m",
+      };
+    }
+
+    return { pos: { x: px, y: py, z: pz }, rotRad, valid: true };
+  }
+
+  public updateGhostVisual(
+    active: boolean,
+    preview?: { pos: { x: number; y: number; z: number }; rotRad: number; valid: boolean }
+  ): void {
+    this.ghostMesh.visible = active && Boolean(preview);
+    if (!active || !preview) return;
+    const def = this.selectedPiece;
+    this.ghostMesh.position.set(preview.pos.x, preview.pos.y, preview.pos.z);
+    this.ghostMesh.rotation.set(0, preview.rotRad, 0);
+    this.ghostMesh.scale.set(def.size[0], def.size[1], def.size[2]);
+    this.ghostHandle.setStabilityColor(0x3a9cff, preview.valid);
+  }
+
+  public placePiece(
+    pieceTypeId: number,
+    pos: { x: number; y: number; z: number },
+    rotStep: number,
+    forcedZdoId?: number
+  ): { zdoId: number; stability: number; isShip: boolean } | null {
+    const def = BUILD_PIECE_BY_TYPE_ID.get(pieceTypeId);
+    if (!def) return null;
+
+    const zdoId = forcedZdoId ?? this.nextZdoId++;
+    if (forcedZdoId && forcedZdoId >= this.nextZdoId) {
+      this.nextZdoId = forcedZdoId + 1;
+    }
+
+    if (def.isShip) {
+      this.spawnShip(zdoId, def.isShip, pos, (rotStep * Math.PI) / 8);
+      return { zdoId, stability: 100, isShip: true };
+    }
+
+    const rotRad = (rotStep * Math.PI) / 8;
+    const quat = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), rotRad);
+
+    // 1. Rapier Grounding check (+0.08m expanded AABB vs terrain/ore/trees) + analytical ground fallback for out-of-ring loaded ZDOs
+    const expand = 0.08;
+    const shape = new this.R.Cuboid(
+      def.size[0] * 0.5 + expand,
+      def.size[1] * 0.5 + expand,
+      def.size[2] * 0.5 + expand
+    );
+    let isGrounded = false;
+    this.world.intersectionsWithShape(
+      pos,
+      { x: quat.x, y: quat.y, z: quat.z, w: quat.w },
+      shape,
+      () => {
+        isGrounded = true;
+        return false;
+      },
+      undefined,
+      packCollisionGroups(0xffff, GROUP_TERRAIN | GROUP_TREE_ORE)
+    );
+    if (!isGrounded && this.sampleGroundY) {
+      const gy = this.sampleGroundY(pos.x, pos.z);
+      if (pos.y - def.size[1] * 0.5 <= gy + 0.15) {
+        isGrounded = true;
+      }
+    }
+
+    // 2. Discover neighbor buildings within expanded AABB (both Rapier BVH + live ZDO AABB for same-frame/load batching)
+    const neighborSet = new Set<number>();
+    const colliderToZdo = new Map<number, number>();
+    for (const b of this.buildings.values()) {
+      colliderToZdo.set(b.collider.handle, b.zdoId);
+      const bDef = BUILD_PIECE_BY_TYPE_ID.get(b.pieceTypeId);
+      if (bDef) {
+        const reachX = (def.size[0] + bDef.size[0]) * 0.5 + expand + 0.06;
+        const reachY = (def.size[1] + bDef.size[1]) * 0.5 + expand + 0.06;
+        const reachZ = (def.size[2] + bDef.size[2]) * 0.5 + expand + 0.06;
+        if (
+          Math.abs(b.pos.x - pos.x) <= reachX &&
+          Math.abs(b.pos.y - pos.y) <= reachY &&
+          Math.abs(b.pos.z - pos.z) <= reachZ
+        ) {
+          neighborSet.add(b.zdoId);
+        }
+      }
+    }
+    this.world.intersectionsWithShape(
+      pos,
+      { x: quat.x, y: quat.y, z: quat.z, w: quat.w },
+      shape,
+      (col) => {
+        const nz = colliderToZdo.get(col.handle);
+        if (nz !== undefined) neighborSet.add(nz);
+        return true;
+      },
+      undefined,
+      packCollisionGroups(0xffff, GROUP_BUILDING)
+    );
+    const neighborIds = [...neighborSet];
+
+    const colDesc = this.R.ColliderDesc.cuboid(
+      def.size[0] * 0.5,
+      def.size[1] * 0.5,
+      def.size[2] * 0.5
+    )
+      .setTranslation(pos.x, pos.y, pos.z)
+      .setRotation({ x: quat.x, y: quat.y, z: quat.z, w: quat.w })
+      .setFriction(0.85)
+      .setCollisionGroups(
+        packCollisionGroups(
+          GROUP_BUILDING,
+          GROUP_PLAYER | GROUP_ENEMY | GROUP_SMOKE | GROUP_PROJECTILE | GROUP_BUILDING
+        )
+      );
+    const collider = this.world.createCollider(colDesc);
+
+    const node: BuildNode = {
+      zdoId,
+      tier: def.tier,
+      pos: { ...pos },
+      isGrounded,
+      support: 0,
+      neighbors: new Set(),
+      collapseTimer: -1,
+    };
+    this.graph.addNode(node, neighborIds);
+
+    const tex =
+      def.tier === MaterialTier.Stone || def.tier === MaterialTier.BlackMarble
+        ? this.textures.stoneTex
+        : def.id === "wood_roof"
+          ? this.textures.thatchTex
+          : this.textures.woodTex;
+    const mat = new THREE.MeshStandardMaterial({
+      color: def.color,
+      map: tex,
+      roughness: 0.85,
+    });
+    const mesh = new THREE.Mesh(
+      new THREE.BoxGeometry(def.size[0], def.size[1], def.size[2]),
+      mat
+    );
+    mesh.position.set(pos.x, pos.y, pos.z);
+    mesh.quaternion.copy(quat);
+    mesh.castShadow = true;
+    mesh.receiveShadow = true;
+    if (def.id === "wood_roof") {
+      mesh.rotation.x = 0.42; // 24 deg pitched roof look
+    }
+    this.scene.add(mesh);
+
+    let fireLight: THREE.PointLight | undefined;
+    if (def.isFire) {
+      fireLight = new THREE.PointLight(0xff8e36, 5.5, 16);
+      fireLight.position.set(pos.x, pos.y + 0.65, pos.z);
+      this.scene.add(fireLight);
+    }
+
+    if (def.isChest) {
+      this.chests.set(zdoId, {
+        zdoId,
+        revision: 0,
+        slots: new Array(16).fill(null),
+      });
+    }
+
+    const spec = MATERIAL_SPECS[def.tier];
+    const stability = Math.max(
+      0,
+      Math.min(100, Math.round((node.support / spec.maxSupport) * 100))
+    );
+
+    this.buildings.set(zdoId, {
+      zdoId,
+      pieceTypeId,
+      pos: { ...pos },
+      rotStep,
+      hp: spec.maxSupport,
+      stability,
+      portalTag: def.isPortal ? "HOME" : undefined,
+      fireLit: Boolean(def.isFire),
+      fireSmothered: false,
+      collider,
+      mesh,
+      fireLight,
+    });
+
+    return { zdoId, stability, isShip: false };
+  }
+
+  public removePiece(zdoId: number): BuildPieceDef | null {
+    const b = this.buildings.get(zdoId);
+    if (!b) return null;
+    const def = BUILD_PIECE_BY_TYPE_ID.get(b.pieceTypeId) || null;
+
+    this.world.removeCollider(b.collider, false);
+    this.scene.remove(b.mesh);
+    b.mesh.geometry.dispose();
+    if (b.fireLight) this.scene.remove(b.fireLight);
+    this.chests.delete(zdoId);
+    this.buildings.delete(zdoId);
+    this.graph.removeNode(zdoId);
+    return def;
+  }
+
+  public spawnShip(
+    zdoId: number,
+    kind: ShipKind,
+    pos: { x: number; y: number; z: number },
+    yawRad: number
+  ): ActiveShipZdo {
+    const cfg = SHIP_CONFIGS[kind];
+    const quat = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), yawRad);
+    const bodyDesc = this.R.RigidBodyDesc.dynamic()
+      .setTranslation(pos.x, pos.y, pos.z)
+      .setRotation({ x: quat.x, y: quat.y, z: quat.z, w: quat.w })
+      .setAdditionalMass(cfg.mass)
+      .setLinearDamping(0.25)
+      .setAngularDamping(1.8);
+    const body = this.world.createRigidBody(bodyDesc);
+
+    const colDesc = this.R.ColliderDesc.cuboid(
+      cfg.halfExtents[0],
+      cfg.halfExtents[1],
+      cfg.halfExtents[2]
+    )
+      .setTranslation(0, -0.15, 0)
+      .setDensity(0.01)
+      .setFriction(0.6)
+      .setCollisionGroups(
+        packCollisionGroups(GROUP_SHIP, GROUP_TERRAIN | GROUP_PLAYER | GROUP_BUILDING | GROUP_SHIP)
+      );
+    this.world.createCollider(colDesc, body);
+
+    const grp = new THREE.Group();
+    const hull = new THREE.Mesh(
+      new THREE.BoxGeometry(cfg.halfExtents[0] * 2, cfg.halfExtents[1] * 2, cfg.halfExtents[2] * 2),
+      new THREE.MeshStandardMaterial({ map: this.textures.woodTex, color: 0x7c532e, roughness: 0.85 })
+    );
+    hull.castShadow = true;
+    hull.receiveShadow = true;
+    grp.add(hull);
+
+    // Mast & Viking striped sail (offset slightly forward so captain at stern has clear view)
+    if (kind !== "raft") {
+      const mast = new THREE.Mesh(
+        new THREE.CylinderGeometry(0.12, 0.16, cfg.halfExtents[2] * 1.15, 6),
+        new THREE.MeshStandardMaterial({ color: 0x4f341b })
+      );
+      mast.position.set(0, cfg.halfExtents[2] * 0.58, -cfg.halfExtents[2] * 0.12);
+      grp.add(mast);
+
+      const sail = new THREE.Mesh(
+        new THREE.PlaneGeometry(cfg.halfExtents[0] * 1.85, cfg.halfExtents[2] * 0.65),
+        new THREE.MeshStandardMaterial({
+          map: this.textures.sailTex,
+          side: THREE.DoubleSide,
+          roughness: 0.8,
+        })
+      );
+      sail.position.set(0, cfg.halfExtents[2] * 0.72, -cfg.halfExtents[2] * 0.12 + 0.2);
+      grp.add(sail);
+    }
+
+    grp.position.set(pos.x, pos.y, pos.z);
+    grp.quaternion.copy(quat);
+    this.scene.add(grp);
+
+    const ship: ActiveShipZdo = {
+      zdoId,
+      kind,
+      body,
+      controller: new ShipBuoyancyController(body, cfg),
+      mesh: grp,
+      cargo: {
+        zdoId,
+        revision: 0,
+        slots: new Array(Math.max(1, cfg.cargoSlots)).fill(null),
+      },
+    };
+    this.ships.set(zdoId, ship);
+    return ship;
+  }
+
+  public findMatchingPortal(sourceZdoId: number): PlacedBuildingZdo | null {
+    const src = this.buildings.get(sourceZdoId);
+    if (!src || !src.portalTag) return null;
+    for (const b of this.buildings.values()) {
+      if (b.zdoId !== sourceZdoId && b.portalTag === src.portalTag) {
+        return b;
+      }
+    }
+    return null;
+  }
+
+  public stepFixed(
+    fixedDt: number,
+    worldTime: number,
+    stormIntensity: number,
+    windDirX: number,
+    windDirZ: number
+  ): void {
+    // 1. Staggered cascading collapse
+    const collapsed = this.graph.stepCollapseTimers(fixedDt);
+    for (const zdoId of collapsed) {
+      this.removePiece(zdoId);
+    }
+
+    // 2. Step ships buoyancy
+    for (const ship of this.ships.values()) {
+      ship.controller.step(worldTime, stormIntensity, windDirX, windDirZ);
+    }
+
+    // 3. Campfire smoke emission (every 2s) & smother check (every 1.5s)
+    this.smokeAccum += fixedDt;
+    if (this.smokeAccum >= 2.0) {
+      this.smokeAccum = 0;
+      for (const b of this.buildings.values()) {
+        const def = BUILD_PIECE_BY_TYPE_ID.get(b.pieceTypeId);
+        if (def?.isFire && b.fireLit && !b.fireSmothered) {
+          this.smokeSim.spawnPuff(b.pos.x, b.pos.y, b.pos.z);
+        }
+      }
+    }
+
+    this.smotherCheckAccum += fixedDt;
+    if (this.smotherCheckAccum >= 1.5) {
+      this.smotherCheckAccum = 0;
+      for (const b of this.buildings.values()) {
+        const def = BUILD_PIECE_BY_TYPE_ID.get(b.pieceTypeId);
+        if (def?.isFire) {
+          b.fireSmothered = this.smokeSim.isFireSmothered(b.pos.x, b.pos.y, b.pos.z);
+          if (b.fireLight) {
+            b.fireLight.intensity = b.fireLit && !b.fireSmothered ? 5.5 : 0;
+          }
+        }
+      }
+    }
+  }
+
+  public syncVisuals(): void {
+    for (const ship of this.ships.values()) {
+      const t = ship.body.translation();
+      const r = ship.body.rotation();
+      ship.mesh.position.set(t.x, t.y, t.z);
+      ship.mesh.quaternion.set(r.x, r.y, r.z, r.w);
+    }
+  }
+}

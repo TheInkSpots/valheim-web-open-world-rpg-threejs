@@ -1,0 +1,19 @@
+{
+  "viewport": [1280, 720],
+  "steps": [
+    {"visible": "#btn-play-solo"},
+    {"click": "#btn-play-solo"},
+    {"expectState": {"started": true, "mode": "playing", "biome": "Meadows"}},
+    {"capture": "opening"},
+    {"hold": ["KeyW", 500]},
+    {"press": "Digit3"},
+    {"expectState": {"foodCount": 1}},
+    {"capture": "moved_and_ate"},
+    {"press": "Tab"},
+    {"visible": "#btn-close-modal"},
+    {"capture": "inventory_open"},
+    {"click": "#btn-close-modal"},
+    {"expectState": {"modal": "none"}},
+    {"capture": "resumed"}
+  ]
+}
