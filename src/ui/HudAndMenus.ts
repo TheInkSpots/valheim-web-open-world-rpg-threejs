@@ -19,6 +19,11 @@ import { WorldSampler } from "../shared/terrainMath";
 import { ActiveCreature } from "../gameplay/CreatureAI";
 import { FloatingDamageNumber } from "../gameplay/CombatSystem";
 import { ActiveBoss } from "../gameplay/BossSystem";
+import {
+  defaultSignalingUrl,
+  normalizeSignalingUrl,
+  saveSignalingUrl,
+} from "../net/SignalingClient";
 
 export type ActiveModal =
   | "title"
@@ -31,8 +36,8 @@ export type ActiveModal =
 
 export interface HudCallbacks {
   onStartSolo: (name: string, seed: string, loadExisting: boolean) => Promise<void>;
-  onHostOnline: (name: string, seed: string) => Promise<string>;
-  onJoinOnline: (name: string, roomCode: string) => Promise<void>;
+  onHostOnline: (name: string, seed: string, wsUrl?: string) => Promise<string>;
+  onJoinOnline: (name: string, roomCode: string, wsUrl?: string) => Promise<void>;
   onImportVWeb: (file: File) => Promise<void>;
   onExportVWeb: () => void;
   onSaveNow: () => Promise<void>;
@@ -269,13 +274,18 @@ export class HudAndMenus {
   }
 
   private renderTitleModal(hasSave: boolean): void {
+    const defaultWs = defaultSignalingUrl();
+    const urlParams =
+      typeof window !== "undefined" ? new URLSearchParams(window.location.search) : null;
+    const prefillRoom = (urlParams?.get("room") || "").toUpperCase();
+
     this.modalEl.innerHTML = `
       <div class="panel title-panel">
         <h1>VALHEIM WEB EDITION</h1>
         <p style="color:var(--text-muted);margin-top:0">
           Open-world Norse survival, structural building, Gerstner sailing &amp; 10-player WebRTC co-op.
         </p>
-        <div class="grid-2" style="margin-bottom:14px">
+        <div class="grid-2" style="margin-bottom:12px">
           <label style="display:flex;flex-direction:column;gap:4px;font-size:14px">
             Viking Name
             <input id="lobby-name" class="input-field" value="Ragnar" maxlength="24" />
@@ -288,6 +298,12 @@ export class HudAndMenus {
             </div>
           </label>
         </div>
+        <div style="margin-bottom:14px">
+          <label style="display:flex;flex-direction:column;gap:4px;font-size:13px;color:var(--text-muted)">
+            Co-op Signaling URL (for online play: wss://...trycloudflare.com or ws://LAN-IP:8080)
+            <input id="lobby-ws-url" class="input-field" value="${defaultWs}" placeholder="wss://your-tunnel.trycloudflare.com" />
+          </label>
+        </div>
         <div style="display:flex;flex-wrap:wrap;gap:10px;margin-bottom:16px">
           <button id="btn-play-solo" class="btn btn-primary">Enter Tenth World (Solo)</button>
           ${hasSave ? '<button id="btn-continue-save" class="btn">Continue Saved World</button>' : ""}
@@ -298,7 +314,7 @@ export class HudAndMenus {
           </label>
         </div>
         <div style="border-top:1px solid var(--border-iron);padding-top:12px;display:flex;gap:8px;align-items:center;flex-wrap:wrap">
-          <input id="lobby-room-code" class="input-field" placeholder="Room Code (e.g. ODIN74)" style="width:240px;text-transform:uppercase" />
+          <input id="lobby-room-code" class="input-field" value="${prefillRoom}" placeholder="Room Code (e.g. ODIN74)" style="width:240px;text-transform:uppercase" />
           <button id="btn-join-coop" class="btn">Join Co-op Room</button>
           <span id="lobby-status" style="font-size:13px;color:var(--accent-gold)"></span>
         </div>
@@ -307,6 +323,7 @@ export class HudAndMenus {
 
     const nameInput = this.modalEl.querySelector("#lobby-name") as HTMLInputElement;
     const seedInput = this.modalEl.querySelector("#lobby-seed") as HTMLInputElement;
+    const wsInput = this.modalEl.querySelector("#lobby-ws-url") as HTMLInputElement;
     const codeInput = this.modalEl.querySelector("#lobby-room-code") as HTMLInputElement;
     const statusEl = this.modalEl.querySelector("#lobby-status") as HTMLSpanElement;
 
@@ -328,9 +345,12 @@ export class HudAndMenus {
 
     this.modalEl.querySelector("#btn-host-coop")?.addEventListener("click", async () => {
       this.audio.ensureStarted();
-      statusEl.textContent = "Creating co-op room...";
+      const wsUrl = normalizeSignalingUrl(wsInput.value || defaultWs);
+      wsInput.value = wsUrl;
+      saveSignalingUrl(wsUrl);
+      statusEl.textContent = `Connecting to ${wsUrl}...`;
       try {
-        const code = await this.cb.onHostOnline(nameInput.value || "Viking", seedInput.value || "VALHEIM");
+        const code = await this.cb.onHostOnline(nameInput.value || "Viking", seedInput.value || "VALHEIM", wsUrl);
         statusEl.textContent = `Room: ${code}`;
       } catch (err) {
         statusEl.textContent = String((err as Error).message);
@@ -344,9 +364,12 @@ export class HudAndMenus {
         statusEl.textContent = "Enter a room code";
         return;
       }
+      const wsUrl = normalizeSignalingUrl(wsInput.value || defaultWs);
+      wsInput.value = wsUrl;
+      saveSignalingUrl(wsUrl);
       statusEl.textContent = `Joining ${code}...`;
       try {
-        await this.cb.onJoinOnline(nameInput.value || "Viking", code);
+        await this.cb.onJoinOnline(nameInput.value || "Viking", code, wsUrl);
       } catch (err) {
         statusEl.textContent = String((err as Error).message);
       }

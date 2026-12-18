@@ -1,5 +1,6 @@
 // Node.js 22+ WebRTC Star-Topology Signaling Server (WebRTC.md §2)
 import { WebSocketServer, WebSocket } from "ws";
+import http from "node:http";
 import crypto from "node:crypto";
 import { fileURLToPath } from "node:url";
 
@@ -44,6 +45,7 @@ export function allocatePeerId(room: Room): number | null {
 }
 
 export interface SignalingServerHandle {
+  httpServer: http.Server;
   wss: WebSocketServer;
   rooms: Map<string, Room>;
   port: number;
@@ -56,7 +58,16 @@ export function startSignalingServer(
 ): Promise<SignalingServerHandle> {
   const rooms = new Map<string, Room>();
   const turnSecret = process.env.TURN_SECRET || "valheim-web-dev-turn-secret";
-  const wss = new WebSocketServer({ host, port, maxPayload: 32 * 1024 });
+
+  const httpServer = http.createServer((req, res) => {
+    res.writeHead(200, {
+      "Content-Type": "application/json",
+      "Access-Control-Allow-Origin": "*",
+    });
+    res.end(JSON.stringify({ ok: true, service: "valheim-signaling", rooms: rooms.size }));
+  });
+
+  const wss = new WebSocketServer({ server: httpServer, maxPayload: 32 * 1024 });
 
   const heartbeatInterval = setInterval(() => {
     for (const room of rooms.values()) {
@@ -246,10 +257,11 @@ export function startSignalingServer(
   });
 
   return new Promise((resolve) => {
-    wss.once("listening", () => {
-      const addr = wss.address();
+    httpServer.listen(port, host, () => {
+      const addr = httpServer.address();
       const boundPort = typeof addr === "object" && addr ? addr.port : port;
       resolve({
+        httpServer,
         wss,
         rooms,
         port: boundPort,
@@ -259,6 +271,7 @@ export function startSignalingServer(
             client.terminate();
           }
           await new Promise<void>((res) => wss.close(() => res()));
+          await new Promise<void>((res) => httpServer.close(() => res()));
         },
       });
     });

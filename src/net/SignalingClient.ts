@@ -26,9 +26,35 @@ export type SignalingMessage =
   | { type: "PONG" }
   | { type: "ERROR"; code: string };
 
+const STORAGE_WS_KEY = "valheim_signaling_url";
+
+export function normalizeSignalingUrl(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  if (trimmed.startsWith("https://")) return "wss://" + trimmed.slice("https://".length);
+  if (trimmed.startsWith("http://")) return "ws://" + trimmed.slice("http://".length);
+  if (!trimmed.startsWith("ws://") && !trimmed.startsWith("wss://")) {
+    return `wss://${trimmed}`;
+  }
+  return trimmed;
+}
+
+export function saveSignalingUrl(url: string): void {
+  if (typeof localStorage !== "undefined" && url) {
+    localStorage.setItem(STORAGE_WS_KEY, normalizeSignalingUrl(url));
+  }
+}
+
 export function defaultSignalingUrl(): string {
+  if (typeof window !== "undefined") {
+    const params = new URLSearchParams(window.location.search);
+    const qp = params.get("ws");
+    if (qp) return normalizeSignalingUrl(qp);
+    const saved = localStorage.getItem(STORAGE_WS_KEY);
+    if (saved) return normalizeSignalingUrl(saved);
+  }
   const envUrl = (import.meta as unknown as { env?: Record<string, string> }).env?.VITE_SIGNALING_URL;
-  if (envUrl) return envUrl;
+  if (envUrl) return normalizeSignalingUrl(envUrl);
   if (typeof window !== "undefined") {
     const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
     return `${proto}//${window.location.host}/ws`;

@@ -114,13 +114,13 @@ class ValheimGameApp {
         this.network.startSolo(seed);
         await this.enterWorld(name, seed, loadExisting);
       },
-      onHostOnline: async (name, seed) => {
-        const res = await this.network.hostOnlineRoom(seed, name);
+      onHostOnline: async (name, seed, wsUrl) => {
+        const res = await this.network.hostOnlineRoom(seed, name, wsUrl);
         await this.enterWorld(name, seed, false);
         return res.roomCode;
       },
-      onJoinOnline: async (name, roomCode) => {
-        const res = await this.network.joinOnlineRoom(roomCode, name);
+      onJoinOnline: async (name, roomCode, wsUrl) => {
+        const res = await this.network.joinOnlineRoom(roomCode, name, wsUrl);
         await this.enterWorld(name, res.worldSeed, false);
       },
       onImportVWeb: async (file) => {
