@@ -90,6 +90,24 @@ export function startSignalingServer(
     return servers;
   };
 
+  const broadcastRoomPlayers = (room: Room) => {
+    const players = [...room.peers.values()].map((p) => ({
+      peerId: p.peerId,
+      name: p.name,
+      isHost: p.peerId === room.hostId,
+    }));
+    const payload = JSON.stringify({
+      type: "ROOM_PLAYERS",
+      hostId: room.hostId,
+      players,
+    });
+    for (const peer of room.peers.values()) {
+      if (peer.ws.readyState === WebSocket.OPEN) {
+        peer.ws.send(payload);
+      }
+    }
+  };
+
   wss.on("connection", (ws) => {
     let activeRoom: Room | null = null;
     let myPeerId = -1;
@@ -151,6 +169,7 @@ export function startSignalingServer(
             iceServers: buildIceServers(`host-${code}`),
           })
         );
+        broadcastRoomPlayers(activeRoom);
         return;
       }
 
@@ -187,16 +206,19 @@ export function startSignalingServer(
           })
         );
 
-        const hostPeer = room.peers.get(room.hostId);
-        if (hostPeer && hostPeer.ws.readyState === WebSocket.OPEN) {
-          hostPeer.ws.send(
-            JSON.stringify({
-              type: "PEER_JOINED",
-              peerId: assignedId,
-              playerName: name,
-            })
-          );
+        // Notify ALL existing peers that a player entered (Host initiates WebRTC offer)
+        for (const peer of room.peers.values()) {
+          if (peer.peerId !== assignedId && peer.ws.readyState === WebSocket.OPEN) {
+            peer.ws.send(
+              JSON.stringify({
+                type: "PEER_JOINED",
+                peerId: assignedId,
+                playerName: name,
+              })
+            );
+          }
         }
+        broadcastRoomPlayers(room);
         return;
       }
 
@@ -215,11 +237,50 @@ export function startSignalingServer(
             })
           );
         }
+        return;
+      }
+
+      // Chatroom broadcast to all peers in room
+      if (activeRoom && msg.type === "CHAT_MSG") {
+        const text = String(msg.text || "").trim().slice(0, 300);
+        if (!text) return;
+        const sender = activeRoom.peers.get(myPeerId);
+        const payload = JSON.stringify({
+          type: "CHAT_MSG",
+          fromPeerId: myPeerId,
+          senderName: sender?.name || `Viking ${myPeerId}`,
+          text,
+          timestamp: Date.now(),
+        });
+        for (const peer of activeRoom.peers.values()) {
+          if (peer.ws.readyState === WebSocket.OPEN) {
+            peer.ws.send(payload);
+          }
+        }
+        return;
+      }
+
+      // WSS fallback relay for player state & reliable events when strict NAT blocks WebRTC P2P
+      if (activeRoom && (msg.type === "RELAY_STATE" || msg.type === "RELAY_EVENT")) {
+        const targetId = msg.targetPeerId !== undefined ? Number(msg.targetPeerId) : null;
+        const payload = JSON.stringify({
+          ...msg,
+          fromPeerId: myPeerId,
+        });
+        for (const peer of activeRoom.peers.values()) {
+          if (peer.peerId === myPeerId) continue;
+          if (targetId !== null && peer.peerId !== targetId) continue;
+          if (peer.ws.readyState === WebSocket.OPEN) {
+            peer.ws.send(payload);
+          }
+        }
+        return;
       }
     });
 
     ws.on("close", () => {
       if (!activeRoom || myPeerId === -1) return;
+      const leavingName = activeRoom.peers.get(myPeerId)?.name || `Viking ${myPeerId}`;
       activeRoom.peers.delete(myPeerId);
 
       if (activeRoom.peers.size === 0) {
@@ -242,17 +303,20 @@ export function startSignalingServer(
           }
         }
       } else {
-        const hostPeer = activeRoom.peers.get(activeRoom.hostId);
-        if (hostPeer && hostPeer.ws.readyState === WebSocket.OPEN) {
-          hostPeer.ws.send(
-            JSON.stringify({
-              type: "PEER_LEFT",
-              peerId: myPeerId,
-              reason: "DISCONNECTED",
-            })
-          );
+        for (const peer of activeRoom.peers.values()) {
+          if (peer.ws.readyState === WebSocket.OPEN) {
+            peer.ws.send(
+              JSON.stringify({
+                type: "PEER_LEFT",
+                peerId: myPeerId,
+                playerName: leavingName,
+                reason: "DISCONNECTED",
+              })
+            );
+          }
         }
       }
+      broadcastRoomPlayers(activeRoom);
     });
   });
 

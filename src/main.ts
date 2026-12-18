@@ -33,7 +33,7 @@ import {
   SAVE_VERSION,
   WorldDeltaSaveData,
 } from "./persistence/SaveManager";
-import { ActiveModal, HudAndMenus } from "./ui/HudAndMenus";
+import { ActiveModal, HudAndMenus, RemotePlayerHudInfo } from "./ui/HudAndMenus";
 import {
   BUILD_PIECE_BY_TYPE_ID,
   BiomeId,
@@ -47,6 +47,7 @@ import { ZONE_SIZE } from "./shared/terrainMath";
 
 interface RemotePeerVisual {
   peerId: number;
+  name: string;
   mesh: THREE.Group;
   targetPos: THREE.Vector3;
   pos: THREE.Vector3;
@@ -111,7 +112,7 @@ class ValheimGameApp {
 
     this.hud = new HudAndMenus(this.uiRoot, this.audio, {
       onStartSolo: async (name, seed, loadExisting) => {
-        this.network.startSolo(seed);
+        this.network.startSolo(seed, name);
         await this.enterWorld(name, seed, loadExisting);
       },
       onHostOnline: async (name, seed, wsUrl) => {
@@ -127,7 +128,7 @@ class ValheimGameApp {
         const text = await file.text();
         const bundle = JSON.parse(text) as FullVWebBundle;
         await this.saveManager.saveBundle(bundle.world, bundle.profile);
-        this.network.startSolo(bundle.world.worldSeed);
+        this.network.startSolo(bundle.world.worldSeed, bundle.profile.name);
         await this.enterWorld(bundle.profile.name, bundle.world.worldSeed, true);
       },
       onExportVWeb: () => {
@@ -241,6 +242,27 @@ class ValheimGameApp {
             stackDelta: -s.qty,
           });
         }
+      },
+      onOpenPlayersBoard: () => {
+        if (!this.started) return;
+        if (this.hud.activeModal === "players") {
+          this.hud.setModal("none");
+        } else {
+          this.hud.setModal(
+            "players",
+            this.player,
+            undefined,
+            undefined,
+            this.network.roomCode,
+            this.network.connectedPeerCount,
+            undefined,
+            this.buildRemotePlayerHudInfos(),
+            this.worldSeedStr
+          );
+        }
+      },
+      onSendChat: (text) => {
+        this.network.sendChat(text);
       },
       onModalChanged: (modal: ActiveModal) => {
         this.input.modalOpen = modal !== "none";
@@ -362,8 +384,12 @@ class ValheimGameApp {
       this.audio
     );
 
-    const [spawnGroundY] = this.streamer.sampler.sampleBiomeAndHeight(0, 4);
-    let spawnPos = { x: 0, y: spawnGroundY + 0.5, z: 4 };
+    const offsetAngle = this.network.myPeerId * 1.1;
+    const offsetRadius = this.network.myPeerId === 0 ? 0 : 2.8;
+    const spawnX = Math.cos(offsetAngle) * offsetRadius;
+    const spawnZ = 4 + Math.sin(offsetAngle) * offsetRadius;
+    const [spawnGroundY] = this.streamer.sampler.sampleBiomeAndHeight(spawnX, spawnZ);
+    let spawnPos = { x: spawnX, y: spawnGroundY + 0.5, z: spawnZ };
 
     const loaded = loadExisting ? await this.saveManager.loadBundle().catch(() => null) : null;
     if (loaded) {
@@ -373,6 +399,17 @@ class ValheimGameApp {
     this.charPhysics = new CharacterPhysics(this.R, this.physicsWorld.world, spawnPos);
     this.cameraRig.snapTo(spawnPos);
     this.streamer.update(spawnPos.x, spawnPos.z, this.worldTime, this.stormIntensity);
+
+    // Clear any stale remote peer meshes and spawn visuals for everyone already in the room
+    for (const rp of this.remotePeers.values()) {
+      this.gameRenderer.scene.remove(rp.mesh);
+    }
+    this.remotePeers.clear();
+    for (const p of this.network.onlinePlayers) {
+      if (p.peerId !== this.network.myPeerId) {
+        this.createRemotePeerVisual(p.peerId, p.name);
+      }
+    }
 
     if (loaded) {
       this.applyWorldDelta(loaded.world);
@@ -385,6 +422,15 @@ class ValheimGameApp {
     this.started = true;
     this.hud.setModal("none");
     this.hud.addToast(`Welcome to Valheim, ${playerName}! Seed: ${this.worldSeedStr}`);
+    this.hud.addChatMessage({
+      fromPeerId: -1,
+      senderName: "System",
+      text: this.network.roomCode
+        ? `Entered room ${this.network.roomCode} (${this.network.onlinePlayers.length} online).`
+        : `Entered solo world (Seed: ${this.worldSeedStr}).`,
+      timestamp: Date.now(),
+      system: true,
+    });
     if (this.network.roomCode) {
       this.hud.addToast(`Co-op Room Code: ${this.network.roomCode}`);
     }
@@ -392,22 +438,93 @@ class ValheimGameApp {
 
   private wireNetworkCallbacks(): void {
     this.network.setCallbacks({
-      onPeerJoined: (peerId) => {
-        this.hud.addToast(`Viking ${peerId} joined the world`);
-        this.network.broadcastZoneDelta(this.captureWorldDelta(), peerId);
+      onPlayersUpdated: (players) => {
+        if (!this.started) return;
+        const activeIds = new Set<number>();
+        for (const p of players) {
+          if (p.peerId === this.network.myPeerId) continue;
+          activeIds.add(p.peerId);
+          const existing = this.remotePeers.get(p.peerId);
+          if (!existing) {
+            this.createRemotePeerVisual(p.peerId, p.name);
+          } else {
+            existing.name = p.name;
+          }
+        }
+        for (const [pid, rp] of [...this.remotePeers.entries()]) {
+          if (!activeIds.has(pid)) {
+            this.gameRenderer.scene.remove(rp.mesh);
+            this.remotePeers.delete(pid);
+          }
+        }
+        if (this.hud.activeModal === "players") {
+          this.hud.renderPlayersBoardModal(
+            this.player,
+            this.buildRemotePlayerHudInfos(),
+            this.network.roomCode,
+            this.worldSeedStr
+          );
+        }
       },
-      onPeerLeft: (peerId) => {
+      onPeerJoined: (peerId, name) => {
+        const displayName = name || this.network.getPeerName(peerId);
+        if (this.started && peerId !== this.network.myPeerId) {
+          if (!this.remotePeers.has(peerId)) {
+            this.createRemotePeerVisual(peerId, displayName);
+          }
+          this.audio.playSfx("ui");
+          this.hud.addToast(`⚔️ ${displayName} entered the server!`);
+          this.hud.addChatMessage({
+            fromPeerId: -1,
+            senderName: "System",
+            text: `⚔️ ${displayName} entered the server.`,
+            timestamp: Date.now(),
+            system: true,
+          });
+          if (this.network.role === "host") {
+            this.network.broadcastZoneDelta(this.captureWorldDelta(), peerId);
+          }
+        }
+      },
+      onPeerLeft: (peerId, name) => {
         const rp = this.remotePeers.get(peerId);
+        const displayName = name || rp?.name || `Viking ${peerId}`;
         if (rp) {
           this.gameRenderer.scene.remove(rp.mesh);
           this.remotePeers.delete(peerId);
         }
-        this.hud.addToast(`Viking ${peerId} disconnected`);
+        if (this.started) {
+          this.hud.addToast(`${displayName} left the server`);
+          this.hud.addChatMessage({
+            fromPeerId: -1,
+            senderName: "System",
+            text: `${displayName} left the server.`,
+            timestamp: Date.now(),
+            system: true,
+          });
+        }
+      },
+      onChatMessage: (msg) => {
+        this.hud.addChatMessage(msg);
+        if (msg.fromPeerId !== this.network.myPeerId && !msg.system) {
+          this.audio.playSfx("ui");
+        }
+      },
+      onPeerStateRelay: (peerId, state) => {
+        if (!this.started || peerId === this.network.myPeerId) return;
+        let rp = this.remotePeers.get(peerId);
+        if (!rp) {
+          rp = this.createRemotePeerVisual(peerId, this.network.getPeerName(peerId));
+        }
+        rp.targetPos.set(state.pos.x, state.pos.y, state.pos.z);
+        rp.yawRad = state.yawRad;
+        rp.hp = state.hp;
+        rp.pvp = Boolean(state.flags & PLAYER_FLAG.PVP);
       },
       onClientInput: (peerId, pkt) => {
         let rp = this.remotePeers.get(peerId);
         if (!rp) {
-          rp = this.createRemotePeerVisual(peerId);
+          rp = this.createRemotePeerVisual(peerId, this.network.getPeerName(peerId));
         }
         rp.targetPos.set(pkt.pos.x, pkt.pos.y, pkt.pos.z);
         rp.yawRad = pkt.yawRad;
@@ -418,7 +535,7 @@ class ValheimGameApp {
         for (const p of snap.players) {
           if (p.peerId === this.network.myPeerId) continue;
           let rp = this.remotePeers.get(p.peerId);
-          if (!rp) rp = this.createRemotePeerVisual(p.peerId);
+          if (!rp) rp = this.createRemotePeerVisual(p.peerId, this.network.getPeerName(p.peerId));
           rp.targetPos.set(p.posX, p.posY, p.posZ);
           rp.yawRad = p.yawRad;
           rp.hp = p.hp;
@@ -475,28 +592,141 @@ class ValheimGameApp {
     });
   }
 
-  private createRemotePeerVisual(peerId: number): RemotePeerVisual {
+  private createRemotePeerVisual(peerId: number, name = `Viking ${peerId}`): RemotePeerVisual {
     const grp = new THREE.Group();
-    const mesh = new THREE.Mesh(
-      new THREE.BoxGeometry(0.65, 1.65, 0.4),
-      new THREE.MeshStandardMaterial({ color: 0x3b86d1, roughness: 0.7 })
+    const capePalette = [0x2a6fb8, 0xb83b2a, 0x2f8f54, 0x8f4bb8, 0xc98b24, 0x2499a8];
+    const capeColor = capePalette[peerId % capePalette.length];
+
+    const bodyMat = new THREE.MeshStandardMaterial({ color: 0x5c422c, roughness: 0.85 });
+    const skinMat = new THREE.MeshStandardMaterial({ color: 0xe3b896, roughness: 0.8 });
+    const helmMat = new THREE.MeshStandardMaterial({ color: 0x87909c, metalness: 0.65, roughness: 0.35 });
+    const capeMat = new THREE.MeshStandardMaterial({ color: capeColor, roughness: 0.85 });
+
+    // Torso
+    const torso = new THREE.Mesh(new THREE.BoxGeometry(0.64, 0.78, 0.38), bodyMat);
+    torso.position.y = 1.08;
+    torso.castShadow = true;
+    grp.add(torso);
+
+    // Distinct colored Viking cape
+    const cape = new THREE.Mesh(new THREE.BoxGeometry(0.58, 0.92, 0.08), capeMat);
+    cape.position.set(0, 1.02, -0.24);
+    cape.castShadow = true;
+    grp.add(cape);
+
+    // Head & Norse helmet with horns
+    const head = new THREE.Mesh(new THREE.BoxGeometry(0.38, 0.38, 0.38), skinMat);
+    head.position.y = 1.68;
+    head.castShadow = true;
+    grp.add(head);
+
+    const helm = new THREE.Mesh(new THREE.CylinderGeometry(0.24, 0.25, 0.2, 8), helmMat);
+    helm.position.y = 1.84;
+    grp.add(helm);
+
+    const hornGeo = new THREE.ConeGeometry(0.06, 0.28, 5);
+    const hornMat = new THREE.MeshStandardMaterial({ color: 0xe6dec8 });
+    const leftHorn = new THREE.Mesh(hornGeo, hornMat);
+    leftHorn.position.set(-0.26, 1.94, 0);
+    leftHorn.rotation.z = 0.65;
+    grp.add(leftHorn);
+
+    const rightHorn = new THREE.Mesh(hornGeo, hornMat);
+    rightHorn.position.set(0.26, 1.94, 0);
+    rightHorn.rotation.z = -0.65;
+    grp.add(rightHorn);
+
+    // Limbs & Axe
+    const armGeo = new THREE.BoxGeometry(0.18, 0.64, 0.18);
+    const leftArm = new THREE.Mesh(armGeo, bodyMat);
+    leftArm.position.set(-0.42, 1.05, 0);
+    leftArm.castShadow = true;
+    grp.add(leftArm);
+
+    const rightArm = new THREE.Mesh(armGeo, bodyMat);
+    rightArm.position.set(0.42, 1.05, 0);
+    rightArm.castShadow = true;
+    grp.add(rightArm);
+
+    const axe = new THREE.Mesh(
+      new THREE.BoxGeometry(0.08, 0.72, 0.16),
+      new THREE.MeshStandardMaterial({ color: 0xaab4bf, metalness: 0.7, roughness: 0.3 })
     );
-    mesh.position.y = 0.85;
-    mesh.castShadow = true;
-    grp.add(mesh);
+    axe.position.set(0.42, 0.9, 0.35);
+    axe.rotation.x = Math.PI * 0.35;
+    grp.add(axe);
+
+    const legGeo = new THREE.BoxGeometry(0.22, 0.68, 0.22);
+    const legMat = new THREE.MeshStandardMaterial({ color: 0x3b2c20, roughness: 0.9 });
+    const leftLeg = new THREE.Mesh(legGeo, legMat);
+    leftLeg.position.set(-0.17, 0.34, 0);
+    leftLeg.castShadow = true;
+    grp.add(leftLeg);
+
+    const rightLeg = new THREE.Mesh(legGeo, legMat);
+    rightLeg.position.set(0.17, 0.34, 0);
+    rightLeg.castShadow = true;
+    grp.add(rightLeg);
+
+    const ang = peerId * 1.1;
+    const rad = peerId === 0 ? 0 : 2.8;
+    const initX = Math.cos(ang) * rad;
+    const initZ = 4 + Math.sin(ang) * rad;
+    const initY = this.streamer
+      ? this.streamer.sampler.sampleBiomeAndHeight(initX, initZ)[0] + 0.5
+      : 8;
+
+    grp.position.set(initX, initY, initZ);
     this.gameRenderer.scene.add(grp);
 
     const rp: RemotePeerVisual = {
       peerId,
+      name,
       mesh: grp,
-      targetPos: new THREE.Vector3(0, 8, 4),
-      pos: new THREE.Vector3(0, 8, 4),
+      targetPos: new THREE.Vector3(initX, initY, initZ),
+      pos: new THREE.Vector3(initX, initY, initZ),
       yawRad: 0,
       hp: 25,
       pvp: false,
     };
     this.remotePeers.set(peerId, rp);
     return rp;
+  }
+
+  private buildRemotePlayerHudInfos(): RemotePlayerHudInfo[] {
+    const list: RemotePlayerHudInfo[] = [];
+    const seen = new Set<number>();
+    for (const p of this.network.onlinePlayers) {
+      if (p.peerId === this.network.myPeerId) continue;
+      seen.add(p.peerId);
+      const rp = this.remotePeers.get(p.peerId);
+      list.push({
+        peerId: p.peerId,
+        name: p.name,
+        pos: rp
+          ? { x: rp.pos.x, y: rp.pos.y, z: rp.pos.z }
+          : { x: 0, y: 8, z: 4 },
+        hp: rp ? rp.hp : 25,
+        maxHp: 25,
+        isHost: p.isHost,
+        transport: this.network.getTransportMode(p.peerId),
+        pvp: rp ? rp.pvp : false,
+      });
+    }
+    for (const [pid, rp] of this.remotePeers.entries()) {
+      if (seen.has(pid)) continue;
+      list.push({
+        peerId: pid,
+        name: rp.name,
+        pos: { x: rp.pos.x, y: rp.pos.y, z: rp.pos.z },
+        hp: rp.hp,
+        maxHp: 25,
+        isHost: pid === this.network.hostId,
+        transport: this.network.getTransportMode(pid),
+        pvp: rp.pvp,
+      });
+    }
+    return list;
   }
 
   private frame(realDt: number): void {
@@ -534,6 +764,29 @@ class ValheimGameApp {
       else if (this.hud.activeModal === "none") {
         this.hud.setModal("map", this.player, undefined, this.streamer.sampler);
       }
+    }
+    if (this.input.consumePressed("KeyP")) {
+      if (this.hud.activeModal === "players") this.hud.setModal("none");
+      else if (this.hud.activeModal === "none") {
+        this.hud.setModal(
+          "players",
+          this.player,
+          undefined,
+          undefined,
+          this.network.roomCode,
+          this.network.connectedPeerCount,
+          undefined,
+          this.buildRemotePlayerHudInfos(),
+          this.worldSeedStr
+        );
+      }
+    }
+    if (
+      (this.input.consumePressed("KeyT") || this.input.consumePressed("Enter")) &&
+      this.hud.activeModal === "none" &&
+      !this.hud.isChatFocused()
+    ) {
+      this.hud.focusChatInput();
     }
     if (this.input.consumePressed("Escape")) {
       if (this.hud.activeModal === "none") {
@@ -916,7 +1169,8 @@ class ValheimGameApp {
       this.gameRenderer.camera,
       this.streamer.sampler,
       this.network.roomCode,
-      this.network.connectedPeerCount
+      this.network.connectedPeerCount,
+      this.buildRemotePlayerHudInfos()
     );
 
     this.input.endFrame();
@@ -1396,6 +1650,9 @@ class ValheimGameApp {
         peerId: this.network.myPeerId,
         roomCode: this.network.roomCode,
         connectedPeers: this.network.connectedPeerCount,
+        onlinePlayers: this.network.onlinePlayers.length,
+        remotePeerCount: this.remotePeers.size,
+        chatCount: this.hud.chatMessageCount,
         biome: BIOME_NAMES_EXPORT[biome] || "Meadows",
         hp: Math.round(this.player.hp),
         maxHp: Math.round(this.stats.getStat("maxHp")),

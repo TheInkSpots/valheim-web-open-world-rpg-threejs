@@ -20,6 +20,7 @@ import { ActiveCreature } from "../gameplay/CreatureAI";
 import { FloatingDamageNumber } from "../gameplay/CombatSystem";
 import { ActiveBoss } from "../gameplay/BossSystem";
 import {
+  ChatMessage,
   defaultSignalingUrl,
   normalizeSignalingUrl,
   saveSignalingUrl,
@@ -32,7 +33,19 @@ export type ActiveModal =
   | "build"
   | "map"
   | "chest"
+  | "players"
   | "pause";
+
+export interface RemotePlayerHudInfo {
+  peerId: number;
+  name: string;
+  pos: { x: number; y: number; z: number };
+  hp: number;
+  maxHp: number;
+  isHost: boolean;
+  transport: "webrtc" | "relay" | "solo";
+  pvp: boolean;
+}
 
 export interface HudCallbacks {
   onStartSolo: (name: string, seed: string, loadExisting: boolean) => Promise<void>;
@@ -50,6 +63,8 @@ export interface HudCallbacks {
   onAddMapPin: (label: string, x: number, z: number) => void;
   onChestDeposit: (chest: ChestContainerState, bagIdx: number) => void;
   onChestWithdraw: (chest: ChestContainerState, chestIdx: number) => void;
+  onOpenPlayersBoard: () => void;
+  onSendChat: (text: string) => void;
   onModalChanged: (modal: ActiveModal) => void;
   onPixelRatioChange: (cap: number) => void;
   onShakeStrengthChange: (val: number) => void;
@@ -84,6 +99,11 @@ export class HudAndMenus {
   private windArrowEl!: HTMLDivElement;
   private statusPillsEl!: HTMLDivElement;
   private forsakenBadgeEl!: HTMLButtonElement;
+  private playersBadgeEl!: HTMLButtonElement;
+  private chatMessagesEl!: HTMLDivElement;
+  private chatInputEl!: HTMLInputElement;
+  private chatHistory: ChatMessage[] = [];
+  private latestRemotePlayers: RemotePlayerHudInfo[] = [];
   private promptEl!: HTMLDivElement;
   private bossBarWrapEl!: HTMLDivElement;
   private bossNameEl!: HTMLDivElement;
@@ -147,6 +167,7 @@ export class HudAndMenus {
           <div class="wind-arrow" id="wind-arrow" title="Wind Direction">↑</div>
         </div>
         <div class="biome-readout" id="biome-readout">Meadows • Day 1</div>
+        <button class="players-badge" id="players-badge">👥 Online: 1 [P]</button>
         <button class="forsaken-badge" id="forsaken-badge">[F] No Power</button>
         <div class="status-pills" id="status-pills"></div>
       </div>
@@ -174,9 +195,18 @@ export class HudAndMenus {
       <div class="center-reticle"></div>
       <div class="interact-prompt hidden" id="interact-prompt"></div>
       <div class="sail-hud hidden" id="sail-hud"></div>
+      <div class="chat-box" id="chat-box">
+        <div class="chat-messages" id="chat-messages">
+          <div class="chat-line system">Press T or Enter to chat • P for Online Players</div>
+        </div>
+        <form class="chat-form" id="chat-form">
+          <input id="chat-input" class="chat-input" type="text" maxlength="300" placeholder="Say something... [T / Enter]" autocomplete="off" />
+          <button id="chat-send-btn" class="chat-send-btn" type="submit">Send</button>
+        </form>
+      </div>
       <div class="toast-feed" id="toast-feed"></div>
       <div id="controls-pill" style="position:absolute;bottom:0;left:50%;transform:translateX(-50%);background:rgba(16,13,11,0.78);border:1px solid #4d4741;border-radius:4px;padding:4px 10px;font-size:12px;color:#d6c9b4;">
-        WASD Move • Shift Sprint • Space Jump • LClick/J Attack/Build • RClick/K Block/Parry • E Interact • Tab Bag • B Build • M Map • F Power • H Hide
+        WASD Move • Shift Sprint • Space Jump • LClick/J Attack/Build • E Interact • Tab Bag • B Build • M Map • P Players • T Chat • H Hide
       </div>
     `;
     this.root.appendChild(this.hudEl);
@@ -205,6 +235,9 @@ export class HudAndMenus {
     this.windArrowEl = this.hudEl.querySelector("#wind-arrow")!;
     this.statusPillsEl = this.hudEl.querySelector("#status-pills")!;
     this.forsakenBadgeEl = this.hudEl.querySelector("#forsaken-badge")!;
+    this.playersBadgeEl = this.hudEl.querySelector("#players-badge")!;
+    this.chatMessagesEl = this.hudEl.querySelector("#chat-messages")!;
+    this.chatInputEl = this.hudEl.querySelector("#chat-input")!;
     this.promptEl = this.hudEl.querySelector("#interact-prompt")!;
     this.bossBarWrapEl = this.hudEl.querySelector("#boss-bar-wrap")!;
     this.bossNameEl = this.hudEl.querySelector("#boss-name")!;
@@ -216,6 +249,69 @@ export class HudAndMenus {
     this.minimapCtx = this.minimapCanvas.getContext("2d")!;
 
     this.forsakenBadgeEl.addEventListener("click", () => this.cb.onActivateForsakenPower());
+    this.playersBadgeEl.addEventListener("click", () => this.cb.onOpenPlayersBoard());
+
+    const chatForm = this.hudEl.querySelector("#chat-form") as HTMLFormElement;
+    chatForm.addEventListener("submit", (e) => {
+      e.preventDefault();
+      const text = this.chatInputEl.value.trim();
+      if (text) {
+        this.cb.onSendChat(text);
+        this.chatInputEl.value = "";
+      }
+      this.chatInputEl.blur();
+    });
+    this.chatInputEl.addEventListener("keydown", (e) => {
+      if (e.code === "Escape") {
+        e.preventDefault();
+        this.chatInputEl.blur();
+      }
+    });
+  }
+
+  public isChatFocused(): boolean {
+    return document.activeElement === this.chatInputEl;
+  }
+
+  public focusChatInput(): void {
+    if (document.pointerLockElement) {
+      document.exitPointerLock?.();
+    }
+    this.chatInputEl.focus();
+  }
+
+  public get chatMessageCount(): number {
+    return this.chatHistory.length;
+  }
+
+  public addChatMessage(msg: ChatMessage): void {
+    this.chatHistory.push(msg);
+    if (this.chatHistory.length > 50) this.chatHistory.shift();
+    this.renderChatMessages();
+  }
+
+  private renderChatMessages(): void {
+    const html = this.chatHistory
+      .map((m) => {
+        const d = new Date(m.timestamp);
+        const hh = String(d.getHours()).padStart(2, "0");
+        const mm = String(d.getMinutes()).padStart(2, "0");
+        if (m.system) {
+          return `<div class="chat-line system"><span class="chat-time">${hh}:${mm}</span>${this.escapeHtml(m.text)}</div>`;
+        }
+        return `<div class="chat-line"><span class="chat-time">${hh}:${mm}</span><span class="chat-sender">${this.escapeHtml(m.senderName)}:</span> ${this.escapeHtml(m.text)}</div>`;
+      })
+      .join("");
+    this.chatMessagesEl.innerHTML = html;
+    this.chatMessagesEl.scrollTop = this.chatMessagesEl.scrollHeight;
+  }
+
+  private escapeHtml(str: string): string {
+    return str
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
   }
 
   public addToast(text: string): void {
@@ -241,7 +337,9 @@ export class HudAndMenus {
     sampler?: WorldSampler,
     roomCode?: string,
     connectedPeers?: number,
-    chest?: ChestContainerState
+    chest?: ChestContainerState,
+    playersList?: RemotePlayerHudInfo[],
+    worldSeed?: string
   ): void {
     this.activeModal = modal;
     if (chest) this.activeChest = chest;
@@ -267,6 +365,8 @@ export class HudAndMenus {
         this.renderMapModal(player, sampler);
       } else if (modal === "chest" && player && this.activeChest) {
         this.renderChestModal(player, this.activeChest);
+      } else if (modal === "players" && player) {
+        this.renderPlayersBoardModal(player, playersList || this.latestRemotePlayers, roomCode || "", worldSeed || "");
       } else if (modal === "pause") {
         this.renderPauseModal(roomCode || "", connectedPeers || 0);
       }
@@ -588,6 +688,22 @@ export class HudAndMenus {
         ctx.fillText(pin.label, sx + 8, sy + 4);
       }
 
+      // Remote Vikings on World Map
+      for (const rp of this.latestRemotePlayers) {
+        const sx = cx + (rp.pos.x - px) * this.mapZoom;
+        const sy = cy + (rp.pos.z - pz) * this.mapZoom;
+        ctx.fillStyle = "#5ce1ff";
+        ctx.beginPath();
+        ctx.arc(sx, sy, 6, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = "#ffffff";
+        ctx.lineWidth = 1.5;
+        ctx.stroke();
+        ctx.fillStyle = "#b8f0ff";
+        ctx.font = "bold 12px sans-serif";
+        ctx.fillText(rp.name, sx + 8, sy + 4);
+      }
+
       // Player triangle
       ctx.fillStyle = "#ffffff";
       ctx.beginPath();
@@ -660,6 +776,84 @@ export class HudAndMenus {
         this.cb.onChestDeposit(chest, Number(btn.dataset.bslot));
         this.renderChestModal(player, chest);
       });
+    });
+  }
+
+  public renderPlayersBoardModal(
+    player: PlayerController,
+    remotePlayers: RemotePlayerHudInfo[],
+    roomCode: string,
+    worldSeed: string
+  ): void {
+    const myPos = player.meshGroup.position;
+    const myMaxHp = Math.round(player.stats.getStat("maxHp"));
+    const wsUrl = defaultSignalingUrl();
+    const inviteUrl =
+      typeof window !== "undefined" && roomCode
+        ? `${window.location.origin}${window.location.pathname}?ws=${encodeURIComponent(wsUrl)}&room=${encodeURIComponent(roomCode)}`
+        : "";
+
+    const rowsHtml = [
+      `<tr>
+        <td><strong>${this.escapeHtml(player.name)}</strong> <span style="color:var(--accent-gold);font-size:12px">(You)</span></td>
+        <td>${Math.ceil(player.hp)} / ${myMaxHp}</td>
+        <td>${Math.round(myPos.x)}, ${Math.round(myPos.z)}</td>
+        <td>0m</td>
+        <td><span class="transport-pill">Local</span></td>
+      </tr>`,
+      ...remotePlayers.map((rp) => {
+        const dist = Math.round(Math.hypot(rp.pos.x - myPos.x, rp.pos.z - myPos.z));
+        const linkLabel = rp.transport === "webrtc" ? "WebRTC P2P" : "WSS Relay";
+        const linkClass = rp.transport === "webrtc" ? "transport-pill" : "transport-pill relay";
+        return `<tr>
+          <td><strong>${this.escapeHtml(rp.name)}</strong> ${rp.isHost ? '<span style="color:var(--accent-gold);font-size:12px">👑 Host</span>' : ""}</td>
+          <td>${Math.ceil(rp.hp)} / ${Math.round(rp.maxHp)}</td>
+          <td>${Math.round(rp.pos.x)}, ${Math.round(rp.pos.z)}</td>
+          <td>${dist}m</td>
+          <td><span class="${linkClass}">${linkLabel}</span></td>
+        </tr>`;
+      }),
+    ].join("");
+
+    this.modalEl.innerHTML = `
+      <div class="panel" id="players-board-panel" style="width:min(680px, 94vw)">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">
+          <h2>Online Vikings (${1 + remotePlayers.length})</h2>
+          <button id="btn-close-players" class="btn">Close [P]</button>
+        </div>
+        <div style="display:flex;flex-wrap:wrap;gap:10px;align-items:center;padding:8px 10px;background:var(--bg-card);border:1px solid var(--border-gold);border-radius:5px;font-size:13px">
+          <span>World Seed: <strong>${this.escapeHtml(worldSeed || "VALHEIM")}</strong></span>
+          ${
+            roomCode
+              ? `<span>• Room Code: <strong id="board-room-code">${this.escapeHtml(roomCode)}</strong></span>
+                 <button id="btn-copy-invite" class="btn" style="padding:4px 10px;font-size:12px;margin-left:auto">📋 Copy Invite Link</button>`
+              : `<span style="color:var(--text-muted)">• Solo Mode</span>`
+          }
+        </div>
+        <table class="players-table">
+          <thead>
+            <tr>
+              <th>Viking</th>
+              <th>Health</th>
+              <th>Coords (X, Z)</th>
+              <th>Distance</th>
+              <th>Connection</th>
+            </tr>
+          </thead>
+          <tbody>${rowsHtml}</tbody>
+        </table>
+      </div>
+    `;
+
+    this.modalEl.querySelector("#btn-close-players")?.addEventListener("click", () => this.setModal("none"));
+    this.modalEl.querySelector("#btn-copy-invite")?.addEventListener("click", async () => {
+      if (!inviteUrl) return;
+      try {
+        await navigator.clipboard.writeText(inviteUrl);
+        this.addToast("Invite link copied to clipboard!");
+      } catch {
+        this.addToast(`Invite: ${inviteUrl}`);
+      }
     });
   }
 
@@ -749,8 +943,10 @@ export class HudAndMenus {
     camera: THREE.Camera,
     sampler: WorldSampler,
     roomCode: string,
-    connectedPeers: number
+    connectedPeers: number,
+    remotePlayers: RemotePlayerHudInfo[] = []
   ): void {
+    this.latestRemotePlayers = remotePlayers;
     if (this.activeModal === "title") return;
 
     // 1. Hotbar
@@ -804,8 +1000,10 @@ export class HudAndMenus {
       .join("");
 
     // 4. Biome & Wind & Room Info
-    const roomTag = roomCode ? ` • Room ${roomCode} (${connectedPeers})` : "";
+    const roomTag = roomCode ? ` • Room ${roomCode}` : "";
     this.biomeEl.textContent = `${BIOME_NAMES[biome]} • Day ${dayCount}${roomTag}`;
+    const totalOnline = 1 + Math.max(remotePlayers.length, connectedPeers);
+    this.playersBadgeEl.textContent = `👥 Online: ${totalOnline} [P]`;
     this.windArrowEl.style.transform = `rotate(${Math.round((windAngleRad * 180) / Math.PI)}deg)`;
 
     // 5. Status Pills & Vignettes
@@ -886,10 +1084,10 @@ export class HudAndMenus {
     }
 
     // 9. Minimap update
-    this.updateMinimap(player, sampler);
+    this.updateMinimap(player, sampler, remotePlayers);
 
-    // 10. Floating enemy health plates & damage numbers
-    this.renderFloatingOverlays(creatures, floatingNumbers, camera);
+    // 10. Floating enemy health plates, remote player nameplates & damage numbers
+    this.renderFloatingOverlays(creatures, floatingNumbers, camera, remotePlayers);
   }
 
   private renderToasts(): void {
@@ -898,7 +1096,11 @@ export class HudAndMenus {
       .join("");
   }
 
-  private updateMinimap(player: PlayerController, sampler: WorldSampler): void {
+  private updateMinimap(
+    player: PlayerController,
+    sampler: WorldSampler,
+    remotePlayers: RemotePlayerHudInfo[]
+  ): void {
     const px = player.meshGroup.position.x;
     const pz = player.meshGroup.position.z;
     const zx = Math.floor(px / 64);
@@ -936,6 +1138,23 @@ export class HudAndMenus {
     this.minimapCtx.clearRect(0, 0, 156, 156);
     this.minimapCtx.drawImage(this.minimapImageCanvas, 0, 0);
 
+    // Draw remote Vikings on circular minimap
+    for (const rp of remotePlayers) {
+      const dx = (rp.pos.x - px) / 1.6;
+      const dz = (rp.pos.z - pz) / 1.6;
+      const dist = Math.hypot(dx, dz);
+      const maxR = 68;
+      const clampedX = dist > maxR ? (dx / dist) * maxR : dx;
+      const clampedZ = dist > maxR ? (dz / dist) * maxR : dz;
+      this.minimapCtx.fillStyle = "#5ce1ff";
+      this.minimapCtx.beginPath();
+      this.minimapCtx.arc(78 + clampedX, 78 + clampedZ, 4.5, 0, Math.PI * 2);
+      this.minimapCtx.fill();
+      this.minimapCtx.strokeStyle = "#ffffff";
+      this.minimapCtx.lineWidth = 1.5;
+      this.minimapCtx.stroke();
+    }
+
     // Center Viking arrow
     this.minimapCtx.save();
     this.minimapCtx.translate(78, 78);
@@ -953,11 +1172,24 @@ export class HudAndMenus {
   private renderFloatingOverlays(
     creatures: Iterable<ActiveCreature>,
     floatingNumbers: FloatingDamageNumber[],
-    camera: THREE.Camera
+    camera: THREE.Camera,
+    remotePlayers: RemotePlayerHudInfo[]
   ): void {
     const w = window.innerWidth;
     const h = window.innerHeight;
     let html = "";
+
+    for (const rp of remotePlayers) {
+      this.projVec.set(rp.pos.x, rp.pos.y + 2.35, rp.pos.z).project(camera);
+      if (this.projVec.z > 1) continue;
+      const sx = (this.projVec.x * 0.5 + 0.5) * w;
+      const sy = (-this.projVec.y * 0.5 + 0.5) * h;
+      const pct = Math.max(0, Math.min(100, (rp.hp / Math.max(1, rp.maxHp)) * 100));
+      html += `<div class="player-hp-plate" style="left:${sx.toFixed(0)}px;top:${sy.toFixed(0)}px">
+        <div class="p-name">${rp.isHost ? "👑 " : ""}${this.escapeHtml(rp.name)}</div>
+        <div class="p-track"><div class="p-fill" style="width:${pct}%"></div></div>
+      </div>`;
+    }
 
     for (const c of creatures) {
       if (c.hp >= c.maxHp && c.staggerTimer <= 0) continue;

@@ -25,7 +25,14 @@ import {
   encodeWorldSnapshots,
   readPacketOpcode,
 } from "./PacketCodec";
-import { SignalingClient, SignalingMessage, defaultSignalingUrl } from "./SignalingClient";
+import {
+  ChatMessage,
+  RelayedPlayerState,
+  RoomPlayerInfo,
+  SignalingClient,
+  SignalingMessage,
+  defaultSignalingUrl,
+} from "./SignalingClient";
 import { ZONE_SIZE } from "../shared/terrainMath";
 
 export type NetworkRole = "solo" | "host" | "client";
@@ -54,7 +61,10 @@ export interface NetworkCallbacks {
   onShadowCheckpoint?: (checkpoint: unknown) => void;
   getShadowCheckpoint?: () => unknown;
   onPeerJoined?: (peerId: number, name: string) => void;
-  onPeerLeft?: (peerId: number) => void;
+  onPeerLeft?: (peerId: number, name?: string) => void;
+  onPlayersUpdated?: (players: RoomPlayerInfo[]) => void;
+  onChatMessage?: (msg: ChatMessage) => void;
+  onPeerStateRelay?: (peerId: number, state: RelayedPlayerState) => void;
   onMigrationState?: (migrating: boolean, newHostPeerId?: number) => void;
   onConnectedCountChanged?: (count: number) => void;
 }
@@ -65,15 +75,19 @@ export class NetworkManager {
   public hostId = 0;
   public roomCode = "";
   public worldSeed = "VALHEIM";
+  public localPlayerName = "Viking";
+  public onlinePlayers: RoomPlayerInfo[] = [];
   public iceServers: RTCIceServer[] = [{ urls: "stun:stun.l.google.com:19302" }];
   public migrating = false;
 
   private signaling: SignalingClient | null = null;
   private peers = new Map<number, PeerLink>();
+  private peerNames = new Map<number, string>();
   private clientToHost: PeerLink | null = null;
   private seq = 0;
   private ackTick = 0;
   private snapshotAccum = 0;
+  private relayAccum = 0;
   private checkpointAccum = 0;
   private callbacks: NetworkCallbacks = {};
   private cachedShadowCheckpoint: unknown = null;
@@ -83,7 +97,28 @@ export class NetworkManager {
     this.callbacks = cb;
   }
 
+  public getPeerName(peerId: number): string {
+    return this.peerNames.get(peerId) || `Viking ${peerId}`;
+  }
+
+  public getTransportMode(peerId?: number): "webrtc" | "relay" | "solo" {
+    if (this.role === "solo") return "solo";
+    if (this.role === "client") {
+      return this.clientToHost?.unreliable?.readyState === "open" ? "webrtc" : "relay";
+    }
+    if (peerId !== undefined) {
+      const link = this.peers.get(peerId);
+      return link?.unreliable?.readyState === "open" ? "webrtc" : "relay";
+    }
+    for (const link of this.peers.values()) {
+      if (link.unreliable?.readyState === "open") return "webrtc";
+    }
+    return "relay";
+  }
+
   public get connectedPeerCount(): number {
+    if (this.role === "solo") return 0;
+    const rosterOthers = Math.max(0, this.onlinePlayers.length - 1);
     if (this.role === "host") {
       let open = 0;
       for (const p of this.peers.values()) {
@@ -91,21 +126,41 @@ export class NetworkManager {
           open++;
         }
       }
-      return open;
+      return Math.max(open, rosterOthers);
     }
     if (this.role === "client") {
-      return this.clientToHost?.reliable?.readyState === "open" ? 1 : 0;
+      const direct = this.clientToHost?.reliable?.readyState === "open" ? 1 : 0;
+      return Math.max(direct, rosterOthers);
     }
     return 0;
   }
 
-  public startSolo(worldSeed: string): void {
+  public startSolo(worldSeed: string, playerName = "Viking"): void {
     this.disconnect();
     this.role = "solo";
     this.myPeerId = 0;
     this.hostId = 0;
     this.roomCode = "";
     this.worldSeed = worldSeed;
+    this.localPlayerName = playerName;
+    this.onlinePlayers = [{ peerId: 0, name: playerName, isHost: true }];
+    this.peerNames.set(0, playerName);
+    this.callbacks.onPlayersUpdated?.(this.onlinePlayers);
+  }
+
+  public sendChat(text: string): void {
+    const trimmed = text.trim().slice(0, 300);
+    if (!trimmed) return;
+    if (this.role === "solo" || !this.signaling) {
+      this.callbacks.onChatMessage?.({
+        fromPeerId: this.myPeerId,
+        senderName: this.localPlayerName,
+        text: trimmed,
+        timestamp: Date.now(),
+      });
+      return;
+    }
+    this.signaling.send({ type: "CHAT_MSG", text: trimmed });
   }
 
   public async hostOnlineRoom(
@@ -116,6 +171,7 @@ export class NetworkManager {
     this.disconnect();
     this.role = "host";
     this.worldSeed = worldSeed;
+    this.localPlayerName = playerName;
 
     const sig = new SignalingClient();
     this.signaling = sig;
@@ -155,6 +211,7 @@ export class NetworkManager {
   ): Promise<{ peerId: number; worldSeed: string }> {
     this.disconnect();
     this.role = "client";
+    this.localPlayerName = playerName;
 
     const sig = new SignalingClient();
     this.signaling = sig;
@@ -190,18 +247,52 @@ export class NetworkManager {
   private wireSignalingHandlers(sig: SignalingClient): void {
     sig.onMessage = (msg: SignalingMessage) => {
       switch (msg.type) {
+        case "ROOM_PLAYERS":
+          this.hostId = msg.hostId;
+          this.onlinePlayers = msg.players;
+          this.peerNames.clear();
+          for (const p of msg.players) {
+            this.peerNames.set(p.peerId, p.name);
+          }
+          this.callbacks.onPlayersUpdated?.(msg.players);
+          this.callbacks.onConnectedCountChanged?.(this.connectedPeerCount);
+          break;
+
         case "PEER_JOINED":
+          this.peerNames.set(msg.peerId, msg.playerName);
           if (this.role === "host") {
             this.initiateHostConnection(msg.peerId, msg.playerName).catch(console.error);
           }
+          this.callbacks.onPeerJoined?.(msg.peerId, msg.playerName);
+          this.callbacks.onConnectedCountChanged?.(this.connectedPeerCount);
           break;
 
-        case "PEER_LEFT":
+        case "PEER_LEFT": {
+          const leftName = msg.playerName || this.peerNames.get(msg.peerId) || `Viking ${msg.peerId}`;
           if (this.role === "host") {
             this.closePeer(msg.peerId);
-            this.callbacks.onPeerLeft?.(msg.peerId);
-            this.callbacks.onConnectedCountChanged?.(this.connectedPeerCount);
           }
+          this.peerNames.delete(msg.peerId);
+          this.callbacks.onPeerLeft?.(msg.peerId, leftName);
+          this.callbacks.onConnectedCountChanged?.(this.connectedPeerCount);
+          break;
+        }
+
+        case "CHAT_MSG":
+          this.callbacks.onChatMessage?.({
+            fromPeerId: msg.fromPeerId,
+            senderName: msg.senderName,
+            text: msg.text,
+            timestamp: msg.timestamp,
+          });
+          break;
+
+        case "RELAY_STATE":
+          this.callbacks.onPeerStateRelay?.(msg.fromPeerId, msg.state);
+          break;
+
+        case "RELAY_EVENT":
+          this.handleRelayedEvent(msg.fromPeerId, msg.eventType, msg.payload);
           break;
 
         case "SIGNAL_OFFER":
@@ -286,7 +377,6 @@ export class NetworkManager {
     unreliable.onopen = notifyCount;
     reliable.onopen = () => {
       notifyCount();
-      this.callbacks.onPeerJoined?.(peerId, name);
     };
     unreliable.onclose = notifyCount;
     reliable.onclose = notifyCount;
@@ -552,6 +642,96 @@ export class NetworkManager {
         }
       }
     }
+
+    // WSS fallback state relay (10 Hz) whenever direct WebRTC P2P is not open
+    // Ensures players behind strict NAT/firewalls see each other smoothly over WSS.
+    this.relayAccum += dt;
+    if (this.relayAccum >= 0.1 && this.signaling && this.onlinePlayers.length > 1) {
+      this.relayAccum %= 0.1;
+      const inp = getLocalInput();
+      const { players } = getSnapshotState();
+      const me = players.find((p) => p.peerId === this.myPeerId);
+      const state: RelayedPlayerState = {
+        pos: {
+          x: Math.round(inp.pos.x * 100) / 100,
+          y: Math.round(inp.pos.y * 100) / 100,
+          z: Math.round(inp.pos.z * 100) / 100,
+        },
+        yawRad: Math.round(inp.yawRad * 1000) / 1000,
+        hp: me ? me.hp : 100,
+        flags: inp.flags,
+        animState: inp.animState,
+      };
+
+      if (this.role === "client") {
+        if (this.clientToHost?.unreliable?.readyState !== "open") {
+          this.signaling.send({ type: "RELAY_STATE", state });
+        }
+      } else if (this.role === "host") {
+        let needsRelay = false;
+        for (const p of this.onlinePlayers) {
+          if (p.peerId === this.myPeerId) continue;
+          if (this.peers.get(p.peerId)?.unreliable?.readyState !== "open") {
+            needsRelay = true;
+            break;
+          }
+        }
+        if (needsRelay) {
+          // Relay host state and any relayed peer states to peers without open WebRTC
+          for (const p of this.onlinePlayers) {
+            if (p.peerId === this.myPeerId) continue;
+            if (this.peers.get(p.peerId)?.unreliable?.readyState !== "open") {
+              this.signaling.send({ type: "RELAY_STATE", targetPeerId: p.peerId, state });
+            }
+          }
+        }
+      }
+    }
+  }
+
+  private handleRelayedEvent(fromPeerId: number, eventType: string, payload: unknown): void {
+    switch (eventType) {
+      case "build":
+        this.callbacks.onBuildMutate?.(fromPeerId, payload as BuildMutateEvent);
+        break;
+      case "combat":
+        this.callbacks.onCombatHit?.(fromPeerId, payload as CombatHitEvent);
+        break;
+      case "ore":
+        this.callbacks.onOreCarve?.(fromPeerId, payload as OreCarveEvent);
+        break;
+      case "container":
+        this.callbacks.onContainerTx?.(fromPeerId, payload as ContainerTxEvent);
+        break;
+      case "zone":
+        this.callbacks.onZoneDelta?.(fromPeerId, payload);
+        break;
+      case "boss":
+        this.callbacks.onBossAndPower?.(fromPeerId, payload);
+        break;
+    }
+  }
+
+  private sendRelayFallback(eventType: string, payload: unknown, targetPeerId?: number): void {
+    if (!this.signaling || this.role === "solo") return;
+    if (this.role === "client") {
+      if (this.clientToHost?.reliable?.readyState !== "open") {
+        this.signaling.send({ type: "RELAY_EVENT", eventType, payload });
+      }
+      return;
+    }
+    for (const p of this.onlinePlayers) {
+      if (p.peerId === this.myPeerId) continue;
+      if (targetPeerId !== undefined && p.peerId !== targetPeerId) continue;
+      if (this.peers.get(p.peerId)?.reliable?.readyState !== "open") {
+        this.signaling.send({
+          type: "RELAY_EVENT",
+          targetPeerId: p.peerId,
+          eventType,
+          payload,
+        });
+      }
+    }
   }
 
   public sendReliablePacket(bytes: Uint8Array<ArrayBuffer>, targetPeerId?: number): void {
@@ -572,30 +752,30 @@ export class NetworkManager {
 
   public broadcastBuildMutate(ev: Omit<BuildMutateEvent, "sequence" | "ackTick">): void {
     this.seq = (this.seq + 1) & 0xffff;
-    this.sendReliablePacket(
-      encodeBuildMutate({ ...ev, sequence: this.seq, ackTick: this.ackTick })
-    );
+    const full = { ...ev, sequence: this.seq, ackTick: this.ackTick };
+    this.sendReliablePacket(encodeBuildMutate(full));
+    this.sendRelayFallback("build", full);
   }
 
   public broadcastCombatHit(ev: Omit<CombatHitEvent, "sequence" | "ackTick">): void {
     this.seq = (this.seq + 1) & 0xffff;
-    this.sendReliablePacket(
-      encodeCombatHit({ ...ev, sequence: this.seq, ackTick: this.ackTick })
-    );
+    const full = { ...ev, sequence: this.seq, ackTick: this.ackTick };
+    this.sendReliablePacket(encodeCombatHit(full));
+    this.sendRelayFallback("combat", full);
   }
 
   public broadcastOreCarve(ev: Omit<OreCarveEvent, "sequence" | "ackTick">): void {
     this.seq = (this.seq + 1) & 0xffff;
-    this.sendReliablePacket(
-      encodeOreCarve({ ...ev, sequence: this.seq, ackTick: this.ackTick })
-    );
+    const full = { ...ev, sequence: this.seq, ackTick: this.ackTick };
+    this.sendReliablePacket(encodeOreCarve(full));
+    this.sendRelayFallback("ore", full);
   }
 
   public broadcastContainerTx(ev: Omit<ContainerTxEvent, "sequence" | "ackTick">): void {
     this.seq = (this.seq + 1) & 0xffff;
-    this.sendReliablePacket(
-      encodeContainerTx({ ...ev, sequence: this.seq, ackTick: this.ackTick })
-    );
+    const full = { ...ev, sequence: this.seq, ackTick: this.ackTick };
+    this.sendReliablePacket(encodeContainerTx(full));
+    this.sendRelayFallback("container", full);
   }
 
   public broadcastZoneDelta(payload: unknown, targetPeerId?: number): void {
@@ -604,6 +784,7 @@ export class NetworkManager {
       encodeReliableJson(OPCODE.EVENT_ZONE_DELTA, this.seq, this.ackTick, payload),
       targetPeerId
     );
+    this.sendRelayFallback("zone", payload, targetPeerId);
   }
 
   public broadcastBossAndPower(payload: unknown): void {
@@ -611,6 +792,7 @@ export class NetworkManager {
     this.sendReliablePacket(
       encodeReliableJson(OPCODE.EVENT_BOSS_AND_POWER, this.seq, this.ackTick, payload)
     );
+    this.sendRelayFallback("boss", payload);
   }
 
   private closePeer(peerId: number): void {
@@ -634,5 +816,7 @@ export class NetworkManager {
     }
     this.signaling?.close();
     this.signaling = null;
+    this.onlinePlayers = [];
+    this.peerNames.clear();
   }
 }

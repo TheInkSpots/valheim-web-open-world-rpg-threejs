@@ -1,5 +1,27 @@
 // Lightweight WebSocket signaling client (WebRTC.md §2)
 
+export interface RoomPlayerInfo {
+  peerId: number;
+  name: string;
+  isHost: boolean;
+}
+
+export interface ChatMessage {
+  fromPeerId: number;
+  senderName: string;
+  text: string;
+  timestamp: number;
+  system?: boolean;
+}
+
+export interface RelayedPlayerState {
+  pos: { x: number; y: number; z: number };
+  yawRad: number;
+  hp: number;
+  flags: number;
+  animState: number;
+}
+
 export type SignalingMessage =
   | {
       type: "ROOM_CREATED";
@@ -17,8 +39,12 @@ export type SignalingMessage =
       worldSeed: string;
       iceServers: RTCIceServer[];
     }
+  | { type: "ROOM_PLAYERS"; hostId: number; players: RoomPlayerInfo[] }
   | { type: "PEER_JOINED"; peerId: number; playerName: string }
-  | { type: "PEER_LEFT"; peerId: number; reason: string }
+  | { type: "PEER_LEFT"; peerId: number; playerName?: string; reason: string }
+  | { type: "CHAT_MSG"; fromPeerId: number; senderName: string; text: string; timestamp: number }
+  | { type: "RELAY_STATE"; fromPeerId: number; state: RelayedPlayerState }
+  | { type: "RELAY_EVENT"; fromPeerId: number; eventType: string; payload: unknown }
   | { type: "SIGNAL_OFFER"; fromPeerId: number; targetPeerId: number; sdp: RTCSessionDescriptionInit }
   | { type: "SIGNAL_ANSWER"; fromPeerId: number; targetPeerId: number; sdp: RTCSessionDescriptionInit }
   | { type: "SIGNAL_ICE"; fromPeerId: number; targetPeerId: number; candidate: RTCIceCandidateInit }

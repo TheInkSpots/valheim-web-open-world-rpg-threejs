@@ -309,6 +309,173 @@ body {
   pointer-events: auto;
 }
 
+.players-badge {
+  background: var(--bg-panel);
+  border: 1px solid var(--border-gold);
+  border-radius: 5px;
+  padding: 4px 10px;
+  font-size: 12px;
+  font-weight: 700;
+  color: #bfe4ff;
+  cursor: pointer;
+  pointer-events: auto;
+}
+
+.players-badge:hover {
+  border-color: var(--accent-gold);
+  color: #fff;
+}
+
+.chat-box {
+  position: absolute;
+  bottom: 36px;
+  right: 0;
+  width: min(330px, 34vw);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  pointer-events: auto;
+  z-index: 12;
+}
+
+.chat-messages {
+  background: rgba(14, 12, 10, 0.72);
+  border: 1px solid rgba(157, 122, 60, 0.45);
+  border-radius: 5px;
+  padding: 6px 8px;
+  max-height: 150px;
+  min-height: 44px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 13px;
+  line-height: 1.3;
+  user-select: text;
+}
+
+.chat-line {
+  word-break: break-word;
+  color: var(--text-main);
+  text-shadow: 0 1px 2px #000;
+}
+
+.chat-line.system {
+  color: #ffe29a;
+  font-style: italic;
+}
+
+.chat-sender {
+  color: #7cd4ff;
+  font-weight: 700;
+}
+
+.chat-time {
+  color: var(--text-muted);
+  font-size: 10px;
+  margin-right: 4px;
+}
+
+.chat-form {
+  display: flex;
+  gap: 5px;
+}
+
+.chat-input {
+  flex: 1;
+  background: rgba(12, 10, 9, 0.86);
+  color: var(--text-main);
+  border: 1px solid var(--border-iron);
+  border-radius: 4px;
+  padding: 5px 8px;
+  font-size: 13px;
+  outline: none;
+  user-select: text;
+}
+
+.chat-input:focus {
+  border-color: var(--accent-gold);
+  background: rgba(16, 13, 10, 0.96);
+}
+
+.chat-send-btn {
+  background: linear-gradient(180deg, #4b3a28, #33271a);
+  color: var(--text-main);
+  border: 1px solid var(--border-gold);
+  border-radius: 4px;
+  padding: 4px 10px;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.player-hp-plate {
+  position: absolute;
+  transform: translate(-50%, -100%);
+  min-width: 88px;
+  text-align: center;
+}
+
+.player-hp-plate .p-name {
+  font-size: 12px;
+  font-weight: 800;
+  color: #8ce2ff;
+  text-shadow: 0 1px 3px #000, 0 0 6px rgba(0, 0, 0, 0.9);
+  white-space: nowrap;
+}
+
+.player-hp-plate .p-track {
+  height: 5px;
+  background: rgba(0, 0, 0, 0.85);
+  border: 1px solid #6b9cb8;
+  border-radius: 2px;
+  overflow: hidden;
+  margin-top: 2px;
+}
+
+.player-hp-plate .p-fill {
+  height: 100%;
+  background: linear-gradient(90deg, #2fb56c, #5be896);
+}
+
+.players-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 14px;
+  margin-top: 10px;
+}
+
+.players-table th,
+.players-table td {
+  text-align: left;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--border-iron);
+}
+
+.players-table th {
+  color: var(--accent-gold);
+  font-size: 12px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.transport-pill {
+  display: inline-block;
+  padding: 2px 7px;
+  border-radius: 10px;
+  font-size: 11px;
+  font-weight: 700;
+  background: rgba(60, 120, 90, 0.35);
+  border: 1px solid #4fc98a;
+  color: #b7f7d3;
+}
+
+.transport-pill.relay {
+  background: rgba(60, 100, 140, 0.35);
+  border-color: #6ab5f0;
+  color: #c2e5ff;
+}
+
 .center-reticle {
   position: absolute;
   left: 50%;
@@ -370,7 +537,7 @@ body {
 
 .sail-hud {
   position: absolute;
-  bottom: 12px;
+  bottom: 245px;
   right: 0;
   background: var(--bg-panel);
   border: 2px solid var(--border-gold);

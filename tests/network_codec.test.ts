@@ -24,6 +24,19 @@ function nextMsg(ws: WebSocket): Promise<Record<string, unknown>> {
   });
 }
 
+function waitForType(ws: WebSocket, type: string): Promise<Record<string, unknown>> {
+  return new Promise((resolve) => {
+    const onMsg = (raw: Buffer | ArrayBuffer | Buffer[]) => {
+      const parsed = JSON.parse(raw.toString()) as Record<string, unknown>;
+      if (parsed.type === type) {
+        ws.off("message", onMsg);
+        resolve(parsed);
+      }
+    };
+    ws.on("message", onMsg);
+  });
+}
+
 describe("WebRTC Binary ArrayBuffer Codec & Node.js Signaling Server", () => {
   it("encodes 0x01 in 27 bytes and splits 0x02 snapshots strictly under 1200 bytes MTU", () => {
     const pkt = encodePlayerInput(
@@ -152,24 +165,45 @@ describe("WebRTC Binary ArrayBuffer Codec & Node.js Signaling Server", () => {
 
     const hostWs = new WebSocket(url);
     await new Promise<void>((r) => hostWs.once("open", r));
-    hostWs.send(JSON.stringify({ type: "CREATE_ROOM", worldSeed: "ODIN99", maxPlayers: 10 }));
-    const created = await nextMsg(hostWs);
+    hostWs.send(JSON.stringify({ type: "CREATE_ROOM", worldSeed: "ODIN99", playerName: "Ragnar", maxPlayers: 10 }));
+    const created = await waitForType(hostWs, "ROOM_CREATED");
     expect(created.type).toBe("ROOM_CREATED");
     const roomCode = String(created.roomCode);
 
     const peer1Ws = new WebSocket(url);
     await new Promise<void>((r) => peer1Ws.once("open", r));
-    const hostPeerJoinedP = nextMsg(hostWs);
-    peer1Ws.send(JSON.stringify({ type: "JOIN_ROOM", roomCode }));
-    const joined1 = await nextMsg(peer1Ws);
+    const hostPeerJoinedP = waitForType(hostWs, "PEER_JOINED");
+    const hostRosterP = waitForType(hostWs, "ROOM_PLAYERS");
+    peer1Ws.send(JSON.stringify({ type: "JOIN_ROOM", roomCode, playerName: "Freya" }));
+    const joined1 = await waitForType(peer1Ws, "ROOM_JOINED");
     expect(joined1.type).toBe("ROOM_JOINED");
     expect(joined1.peerId).toBe(1);
     const hostNotif = await hostPeerJoinedP;
     expect(hostNotif.type).toBe("PEER_JOINED");
     expect(hostNotif.peerId).toBe(1);
+    expect(hostNotif.playerName).toBe("Freya");
+    const roster = await hostRosterP;
+    expect(Array.isArray(roster.players)).toBe(true);
+    expect((roster.players as unknown[]).length).toBe(2);
+
+    // Chat broadcast to all peers in room
+    const chatOnHost = waitForType(hostWs, "CHAT_MSG");
+    const chatOnPeer = waitForType(peer1Ws, "CHAT_MSG");
+    peer1Ws.send(JSON.stringify({ type: "CHAT_MSG", text: "Skol!" }));
+    const cHost = await chatOnHost;
+    const cPeer = await chatOnPeer;
+    expect(cHost.senderName).toBe("Freya");
+    expect(cHost.text).toBe("Skol!");
+    expect(cPeer.text).toBe("Skol!");
+
+    // WSS fallback state relay peer1 -> host
+    const relayOnHost = waitForType(hostWs, "RELAY_STATE");
+    peer1Ws.send(JSON.stringify({ type: "RELAY_STATE", state: { pos: { x: 3, y: 8, z: 4 }, yawRad: 1, hp: 25, flags: 0, animState: 0 } }));
+    const relayed = await relayOnHost;
+    expect(relayed.fromPeerId).toBe(1);
 
     // Relay offer host -> peer1
-    const offerWait = nextMsg(peer1Ws);
+    const offerWait = waitForType(peer1Ws, "SIGNAL_OFFER");
     hostWs.send(JSON.stringify({ type: "SIGNAL_OFFER", targetPeerId: 1, sdp: { type: "offer", sdp: "dummy" } }));
     const offer = await offerWait;
     expect(offer.type).toBe("SIGNAL_OFFER");
@@ -181,7 +215,7 @@ describe("WebRTC Binary ArrayBuffer Codec & Node.js Signaling Server", () => {
       const c = new WebSocket(url);
       await new Promise<void>((r) => c.once("open", r));
       c.send(JSON.stringify({ type: "JOIN_ROOM", roomCode }));
-      const m = await nextMsg(c);
+      const m = await waitForType(c, "ROOM_JOINED");
       expect(m.peerId).toBe(i);
       extraClients.push(c);
     }
@@ -194,7 +228,7 @@ describe("WebRTC Binary ArrayBuffer Codec & Node.js Signaling Server", () => {
     overflow.close();
 
     // Host disconnects -> Peer 1 elected new host via HOST_MIGRATE
-    const migrateWait = nextMsg(peer1Ws);
+    const migrateWait = waitForType(peer1Ws, "HOST_MIGRATE");
     hostWs.close();
     const migrate = await migrateWait;
     expect(migrate.type).toBe("HOST_MIGRATE");

@@ -26,12 +26,18 @@ async function waitForHttp(url, timeoutMs = 15000) {
 async function run() {
   await mkdir(SCREENSHOT_DIR, { recursive: true });
 
-  const signaling = await startSignalingServer(8080, "127.0.0.1");
-  const viteProc = spawn("pnpm", ["exec", "vite", "--host", "127.0.0.1", "--port", "5173"], {
-    stdio: ["ignore", "pipe", "pipe"],
-  });
+  const signaling = await startSignalingServer(0, "127.0.0.1");
+  const vitePort = 5179;
+  const viteProc = spawn(
+    "pnpm",
+    ["exec", "vite", "--host", "127.0.0.1", "--port", String(vitePort), "--strictPort"],
+    {
+      stdio: ["ignore", "pipe", "pipe"],
+    }
+  );
 
-  const url = "http://127.0.0.1:5173";
+  const url = `http://127.0.0.1:${vitePort}`;
+  const coopUrl = `${url}/?ws=ws://127.0.0.1:${signaling.port}`;
   let browser;
   const errors = [];
 
@@ -234,7 +240,7 @@ async function run() {
     hostPage.on("pageerror", (e) => errors.push(`HostPageError: ${e.message}`));
     clientPage.on("pageerror", (e) => errors.push(`ClientPageError: ${e.message}`));
 
-    await hostPage.goto(url, { waitUntil: "domcontentloaded" });
+    await hostPage.goto(coopUrl, { waitUntil: "domcontentloaded" });
     await hostPage.waitForSelector("#btn-host-coop", { state: "visible" });
     await hostPage.click("#btn-host-coop");
     await hostPage.waitForFunction(() => {
@@ -244,22 +250,47 @@ async function run() {
     const hostStart = JSON.parse(await hostPage.evaluate(() => window.render_game_to_text()));
     console.log("HOST ROOM CREATED:", hostStart.roomCode);
 
-    await clientPage.goto(url, { waitUntil: "domcontentloaded" });
+    await clientPage.goto(coopUrl, { waitUntil: "domcontentloaded" });
     await clientPage.waitForSelector("#lobby-room-code", { state: "visible" });
+    await clientPage.fill("#lobby-name", "Freya");
     await clientPage.fill("#lobby-room-code", hostStart.roomCode);
     await clientPage.click("#btn-join-coop");
 
-    // Wait for both WebRTC DataChannels to connect
+    // Wait for both peers to connect and spawn each other's Viking visual
     await hostPage.waitForFunction(
-      () => JSON.parse(window.render_game_to_text()).connectedPeers === 1,
+      () => {
+        const s = JSON.parse(window.render_game_to_text());
+        return s.connectedPeers === 1 && s.remotePeerCount === 1 && s.onlinePlayers === 2;
+      },
       null,
       { timeout: 12000 }
     );
     await clientPage.waitForFunction(
-      () => JSON.parse(window.render_game_to_text()).connectedPeers === 1,
+      () => {
+        const s = JSON.parse(window.render_game_to_text());
+        return s.connectedPeers === 1 && s.remotePeerCount === 1 && s.onlinePlayers === 2;
+      },
       null,
       { timeout: 12000 }
     );
+
+    // Test Chatroom: Client sends chat message, Host receives it
+    await clientPage.fill("#chat-input", "Skol from Freya!");
+    await clientPage.click("#chat-send-btn");
+    await hostPage.waitForFunction(
+      () => document.querySelector("#chat-messages")?.textContent?.includes("Skol from Freya!"),
+      null,
+      { timeout: 6000 }
+    );
+
+    // Test Online Players Board [P] on Host
+    await hostPage.keyboard.press("KeyP");
+    await hostPage.waitForSelector("#players-board-panel", { state: "visible" });
+    const boardText = await hostPage.textContent("#players-board-panel");
+    if (!boardText?.includes("Freya") || !boardText?.includes("Ragnar")) {
+      throw new Error(`Players board missing names: ${boardText}`);
+    }
+    await hostPage.keyboard.press("KeyP");
 
     // Host places a Workbench and moves -> Client must receive replicated building ZDO over WebRTC!
     await hostPage.evaluate(() => {
