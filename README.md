@@ -1,5 +1,6 @@
 # valheim-web-open-world-rpg-threejs
 # Game Design Document: Valheim Web Edition
+Demo: https://theinkspots.github.io/valheim-web-open-world-rpg-threejs
 
 **Document Version:** 2.0 (Custom WebGPU Stack Revision)
 
