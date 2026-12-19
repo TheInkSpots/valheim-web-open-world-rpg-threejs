@@ -21,12 +21,15 @@ export class CameraRig {
   private shakeClock = 0;
   private hitStopUntilMs = 0;
   private hitStopScale = 1.0;
+  private occludeRay: RAPIER_TYPES.Ray;
 
   constructor(
     private R: RapierModule,
     private world: RAPIER_TYPES.World,
     private camera: THREE.PerspectiveCamera
-  ) {}
+  ) {
+    this.occludeRay = new R.Ray({ x: 0, y: 0, z: 0 }, { x: 0, y: 0, z: 1 });
+  }
 
   public addYawPitch(dyaw: number, dpitch: number): void {
     this.yaw -= dyaw;
@@ -82,12 +85,14 @@ export class CameraRig {
     const dirZ = Math.cos(this.yaw) * cosPitch;
 
     let actualDist = this.distance;
-    const ray = new this.R.Ray(
-      { x: this.focus.x, y: this.focus.y, z: this.focus.z },
-      { x: dirX, y: dirY, z: dirZ }
-    );
+    this.occludeRay.origin.x = this.focus.x;
+    this.occludeRay.origin.y = this.focus.y;
+    this.occludeRay.origin.z = this.focus.z;
+    this.occludeRay.dir.x = dirX;
+    this.occludeRay.dir.y = dirY;
+    this.occludeRay.dir.z = dirZ;
     const hit = this.world.castRay(
-      ray,
+      this.occludeRay,
       this.distance,
       true,
       undefined,

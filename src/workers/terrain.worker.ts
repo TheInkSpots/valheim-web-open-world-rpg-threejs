@@ -1,5 +1,13 @@
 // Web Worker Procedural Terrain Pipeline (Tech_spec.md Part 1 §2)
-import { createWorldSampler, ZONE_SIZE, ZONE_VERTS, VERT_COUNT, WorldSampler } from "../shared/terrainMath";
+import {
+  createWorldSampler,
+  generateZonePlacements,
+  ZONE_SIZE,
+  ZONE_VERTS,
+  VERT_COUNT,
+  WorldSampler,
+  ZonePlacementData,
+} from "../shared/terrainMath";
 
 export interface ChunkRequest {
   reqId: number;
@@ -20,6 +28,7 @@ export interface ChunkResult {
   normals: Float32Array;
   biomeData: Float32Array; // vec4(biomeA, biomeB, blendWeight, pathWeight)
   rapierHeights: Float32Array | null;
+  placements: ZonePlacementData | null;
 }
 
 let cachedSeed = -1;
@@ -122,6 +131,8 @@ export function buildChunkData(req: ChunkRequest): ChunkResult {
     }
   }
 
+  const placements = lodStep === 1 ? generateZonePlacements(zoneX, zoneZ, sampler) : null;
+
   return {
     reqId: req.reqId,
     zoneX,
@@ -131,6 +142,7 @@ export function buildChunkData(req: ChunkRequest): ChunkResult {
     normals,
     biomeData,
     rapierHeights,
+    placements,
   };
 }
 
@@ -143,6 +155,11 @@ if (typeof self !== "undefined" && typeof (self as unknown as Worker).postMessag
       result.biomeData.buffer,
     ];
     if (result.rapierHeights) transferables.push(result.rapierHeights.buffer);
+    if (result.placements) {
+      for (const ore of result.placements.ores) {
+        transferables.push(ore.gridCoords.buffer);
+      }
+    }
     (self as unknown as DedicatedWorkerGlobalScope).postMessage(result, transferables);
   };
 }

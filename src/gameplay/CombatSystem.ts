@@ -42,6 +42,12 @@ export class CombatSystem {
   public bowDrawing = false;
   public bowCharge = 0;
 
+  // Shared projectile geometries & materials (zero GPU buffer leaks)
+  private fireballGeo = new THREE.SphereGeometry(0.28, 8, 8);
+  private arrowGeo = new THREE.CylinderGeometry(0.04, 0.04, 0.75, 5);
+  private fireballMat = new THREE.MeshBasicMaterial({ color: 0xff6224 });
+  private arrowMat = new THREE.MeshBasicMaterial({ color: 0xe3d2b4 });
+
   constructor(
     private scene: THREE.Scene,
     private streamer: ZoneStreamer,
@@ -316,10 +322,8 @@ export class CombatSystem {
     const dmg = Math.round(baseDmg * (0.5 + 0.5 * charge01) * player.stats.getSkillDamageScale(skill));
 
     const mesh = new THREE.Mesh(
-      isFireball
-        ? new THREE.SphereGeometry(0.28, 8, 8)
-        : new THREE.CylinderGeometry(0.04, 0.04, 0.75, 5),
-      new THREE.MeshBasicMaterial({ color: isFireball ? 0xff6224 : 0xe3d2b4 })
+      isFireball ? this.fireballGeo : this.arrowGeo,
+      isFireball ? this.fireballMat : this.arrowMat
     );
     if (!isFireball) mesh.rotation.x = Math.PI / 2;
 

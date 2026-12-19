@@ -97,6 +97,8 @@ class ValheimGameApp {
   private footstepAccum = 0;
   private inSmokeNow = false;
   private lastBuildPos: { x: number; y: number; z: number } | null = null;
+  private firePositionsBuf: Array<{ x: number; z: number }> = [];
+  private lastAutosaveSig = "";
 
   constructor() {
     this.canvas = document.getElementById("game-canvas") as HTMLCanvasElement;
@@ -693,7 +695,12 @@ class ValheimGameApp {
     return rp;
   }
 
+  private readonly emptyRemoteHudList: RemotePlayerHudInfo[] = [];
+
   private buildRemotePlayerHudInfos(): RemotePlayerHudInfo[] {
+    if (this.remotePeers.size === 0 && this.network.onlinePlayers.length <= 1) {
+      return this.emptyRemoteHudList;
+    }
     const list: RemotePlayerHudInfo[] = [];
     const seen = new Set<number>();
     for (const p of this.network.onlinePlayers) {
@@ -1070,12 +1077,14 @@ class ValheimGameApp {
       this.building
     );
 
-    // AI & Boss step
-    const firePositions: Array<{ x: number; z: number }> = [];
+    // AI & Boss step (reuse firePositionsBuf to avoid per-frame array allocations)
+    this.firePositionsBuf.length = 0;
     for (const b of this.building.buildings.values()) {
-      if (b.fireLit && !b.fireSmothered) firePositions.push({ x: b.pos.x, z: b.pos.z });
+      if (b.fireLit && !b.fireSmothered) {
+        this.firePositionsBuf.push({ x: b.pos.x, z: b.pos.z });
+      }
     }
-    this.creatures.step(simDt, pos, sneaking, firePositions, isNight, (c, dmg) => {
+    this.creatures.step(simDt, pos, sneaking, this.firePositionsBuf, isNight, (c, dmg) => {
       this.combat.resolveIncomingAttack(this.player, dmg, c, c.pos);
     });
     this.bossSystem.stepBoss(simDt, pos, (boss, dmg) => {
@@ -1144,11 +1153,14 @@ class ValheimGameApp {
       () => this.buildHostSnapshotPayload()
     );
 
-    // Autosave throttled every 60s when not fighting a boss
+    // Autosave throttled every 60s when not fighting a boss (skip redundant serialization if unchanged)
     this.saveManager.tickAutosave(
       realDt,
       Boolean(this.bossSystem.activeBoss),
       () => {
+        const sig = `${Math.round(pos.x)}:${Math.round(pos.z)}:${this.building.buildings.size}:${this.building.ships.size}:${this.streamer.choppedTreeIds.size}:${this.streamer.collectedPickupIds.size}:${this.exploredZones.size}`;
+        if (sig === this.lastAutosaveSig) return;
+        this.lastAutosaveSig = sig;
         this.saveManager
           .saveBundle(this.captureWorldDelta(), this.captureProfile())
           .catch(() => {});

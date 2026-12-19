@@ -118,8 +118,67 @@ export class HudAndMenus {
   private minimapCtx!: CanvasRenderingContext2D;
   private minimapImageCanvas: HTMLCanvasElement;
   private minimapImageCtx: CanvasRenderingContext2D;
+  private minimapBackCanvas: HTMLCanvasElement;
+  private minimapBackCtx: CanvasRenderingContext2D;
   private lastMinimapZone = "";
+  private minimapRenderRow = -1;
+  private minimapRenderCx = 0;
+  private minimapRenderCz = 0;
+  private lastMinimapDrawKey = "";
   private projVec = new THREE.Vector3();
+
+  // Dirty-check HUD caches (eliminates 60 Hz Blink Style/Layout & Oilpan DOM GC churn)
+  private hudCache = {
+    hotbarSig: "",
+    hpPct: -1,
+    hpText: "",
+    stamPct: -1,
+    stamText: "",
+    stamOp: "",
+    eitrShown: false,
+    eitrPct: -1,
+    eitrText: "",
+    foodSig: "",
+    biomeText: "",
+    playersText: "",
+    windDeg: -999,
+    pillsSig: "",
+    smoked: false,
+    freezing: false,
+    forsakenText: "",
+    promptText: "",
+    promptVisible: false,
+    bossVisible: false,
+    bossName: "",
+    bossPct: -1,
+    sailVisible: false,
+    sailSig: "",
+  };
+
+  // Pooled floating overlay DOM elements (zero innerHTML allocation per frame)
+  private playerPlatePool: Array<{
+    root: HTMLDivElement;
+    nameEl: HTMLDivElement;
+    fillEl: HTMLDivElement;
+    lastName: string;
+    lastPct: number;
+    visible: boolean;
+  }> = [];
+  private enemyPlatePool: Array<{
+    root: HTMLDivElement;
+    nameEl: HTMLDivElement;
+    fillEl: HTMLDivElement;
+    lastName: string;
+    lastColor: string;
+    lastPct: number;
+    visible: boolean;
+  }> = [];
+  private dmgFloatPool: Array<{
+    root: HTMLDivElement;
+    lastText: string;
+    lastColor: string;
+    visible: boolean;
+  }> = [];
 
   constructor(
     private root: HTMLElement,
@@ -130,6 +189,11 @@ export class HudAndMenus {
     this.minimapImageCanvas.width = 156;
     this.minimapImageCanvas.height = 156;
     this.minimapImageCtx = this.minimapImageCanvas.getContext("2d")!;
+
+    this.minimapBackCanvas = document.createElement("canvas");
+    this.minimapBackCanvas.width = 156;
+    this.minimapBackCanvas.height = 156;
+    this.minimapBackCtx = this.minimapBackCanvas.getContext("2d")!;
 
     this.buildDomSkeleton();
     this.renderTitleModal(false);
@@ -949,80 +1013,149 @@ export class HudAndMenus {
     this.latestRemotePlayers = remotePlayers;
     if (this.activeModal === "title") return;
 
-    // 1. Hotbar
-    const hotbarHtml = player.inventory.slots
-      .slice(0, 8)
-      .map((s, idx) => {
-        const def = s ? ITEMS[s.itemId] : null;
-        const active = idx === player.inventory.selectedHotbar;
-        return `<button class="hotbar-slot ${active ? "active" : ""}" data-hb="${idx}">
-          <span class="hotbar-key">${idx + 1}</span>
-          ${def ? `<span class="hotbar-icon">${def.icon}</span><span class="hotbar-label">${def.name}</span>${s!.qty > 1 ? `<span class="hotbar-qty">${s!.qty}</span>` : ""}` : ""}
-        </button>`;
-      })
-      .join("");
-    if (this.hotbarEl.dataset.snap !== hotbarHtml) {
-      this.hotbarEl.dataset.snap = hotbarHtml;
+    const c = this.hudCache;
+
+    // 1. Hotbar (cheap signature check avoids string building when unchanged)
+    let hotbarSig = `${player.inventory.selectedHotbar}|`;
+    for (let i = 0; i < 8; i++) {
+      const s = player.inventory.slots[i];
+      hotbarSig += s ? `${s.itemId}:${s.qty},` : ",";
+    }
+    if (c.hotbarSig !== hotbarSig) {
+      c.hotbarSig = hotbarSig;
+      const hotbarHtml = player.inventory.slots
+        .slice(0, 8)
+        .map((s, idx) => {
+          const def = s ? ITEMS[s.itemId] : null;
+          const active = idx === player.inventory.selectedHotbar;
+          return `<button class="hotbar-slot ${active ? "active" : ""}" data-hb="${idx}">
+            <span class="hotbar-key">${idx + 1}</span>
+            ${def ? `<span class="hotbar-icon">${def.icon}</span><span class="hotbar-label">${def.name}</span>${s!.qty > 1 ? `<span class="hotbar-qty">${s!.qty}</span>` : ""}` : ""}
+          </button>`;
+        })
+        .join("");
       this.hotbarEl.innerHTML = hotbarHtml;
       this.hotbarEl.querySelectorAll<HTMLButtonElement>("[data-hb]").forEach((btn) => {
         btn.addEventListener("click", () => this.cb.onSelectHotbar(Number(btn.dataset.hb)));
       });
     }
 
-    // 2. Vitals
+    // 2. Vitals (dirty-checked to prevent 60Hz Blink layout invalidation)
     const maxHp = Math.round(player.stats.getStat("maxHp"));
     const maxStam = Math.round(player.stats.getStat("maxStamina"));
     const maxEitr = Math.round(player.stats.getStat("maxEitr"));
 
-    this.hpFillEl.style.width = `${Math.max(0, Math.min(100, (player.hp / maxHp) * 100))}%`;
-    this.hpTextEl.textContent = `${Math.ceil(player.hp)} / ${maxHp}`;
-    this.stamFillEl.style.width = `${Math.max(0, Math.min(100, (player.stamina / maxStam) * 100))}%`;
-    this.stamTextEl.textContent = `${Math.round(player.stamina)} / ${maxStam}`;
-    this.stamTrackEl.style.opacity = player.stamina >= maxStam - 0.5 ? "0.45" : "1.0";
-
-    if (maxEitr > 0) {
-      this.eitrRowEl.classList.remove("hidden");
-      this.eitrFillEl.style.width = `${Math.max(0, Math.min(100, (player.eitr / maxEitr) * 100))}%`;
-      this.eitrTextEl.textContent = `${Math.round(player.eitr)} / ${maxEitr}`;
-    } else {
-      this.eitrRowEl.classList.add("hidden");
+    const hpPct = Math.round(Math.max(0, Math.min(100, (player.hp / maxHp) * 100)) * 2) / 2;
+    if (c.hpPct !== hpPct) {
+      c.hpPct = hpPct;
+      this.hpFillEl.style.width = `${hpPct}%`;
+    }
+    const hpText = `${Math.ceil(player.hp)} / ${maxHp}`;
+    if (c.hpText !== hpText) {
+      c.hpText = hpText;
+      this.hpTextEl.textContent = hpText;
     }
 
-    // 3. 3 Food slots
-    this.foodSlotsEl.innerHTML = [0, 1, 2]
-      .map((i) => {
-        const f = player.foods[i];
-        const def = f ? ITEMS[f.itemId] : null;
-        return `<div class="food-slot ${f ? "filled" : ""}">
-          ${def && f ? `<span>${def.icon}</span><span class="food-timer">${Math.ceil(f.remainingSec / 60)}m</span>` : `<span style="font-size:10px">Food</span>`}
-        </div>`;
-      })
-      .join("");
+    const stamPct = Math.round(Math.max(0, Math.min(100, (player.stamina / maxStam) * 100)) * 2) / 2;
+    if (c.stamPct !== stamPct) {
+      c.stamPct = stamPct;
+      this.stamFillEl.style.width = `${stamPct}%`;
+    }
+    const stamText = `${Math.round(player.stamina)} / ${maxStam}`;
+    if (c.stamText !== stamText) {
+      c.stamText = stamText;
+      this.stamTextEl.textContent = stamText;
+    }
+    const stamOp = player.stamina >= maxStam - 0.5 ? "0.45" : "1.0";
+    if (c.stamOp !== stamOp) {
+      c.stamOp = stamOp;
+      this.stamTrackEl.style.opacity = stamOp;
+    }
+
+    const eitrShown = maxEitr > 0;
+    if (c.eitrShown !== eitrShown) {
+      c.eitrShown = eitrShown;
+      this.eitrRowEl.classList.toggle("hidden", !eitrShown);
+    }
+    if (eitrShown) {
+      const eitrPct = Math.round(Math.max(0, Math.min(100, (player.eitr / maxEitr) * 100)) * 2) / 2;
+      if (c.eitrPct !== eitrPct) {
+        c.eitrPct = eitrPct;
+        this.eitrFillEl.style.width = `${eitrPct}%`;
+      }
+      const eitrText = `${Math.round(player.eitr)} / ${maxEitr}`;
+      if (c.eitrText !== eitrText) {
+        c.eitrText = eitrText;
+        this.eitrTextEl.textContent = eitrText;
+      }
+    }
+
+    // 3. 3 Food slots (dirty-checked: updates only when food changes or minute ticks)
+    let foodSig = "";
+    for (let i = 0; i < 3; i++) {
+      const f = player.foods[i];
+      foodSig += f ? `${f.itemId}:${Math.ceil(f.remainingSec / 60)}|` : "-|";
+    }
+    if (c.foodSig !== foodSig) {
+      c.foodSig = foodSig;
+      this.foodSlotsEl.innerHTML = [0, 1, 2]
+        .map((i) => {
+          const f = player.foods[i];
+          const def = f ? ITEMS[f.itemId] : null;
+          return `<div class="food-slot ${f ? "filled" : ""}">
+            ${def && f ? `<span>${def.icon}</span><span class="food-timer">${Math.ceil(f.remainingSec / 60)}m</span>` : `<span style="font-size:10px">Food</span>`}
+          </div>`;
+        })
+        .join("");
+    }
 
     // 4. Biome & Wind & Room Info
     const roomTag = roomCode ? ` • Room ${roomCode}` : "";
-    this.biomeEl.textContent = `${BIOME_NAMES[biome]} • Day ${dayCount}${roomTag}`;
-    const totalOnline = 1 + Math.max(remotePlayers.length, connectedPeers);
-    this.playersBadgeEl.textContent = `👥 Online: ${totalOnline} [P]`;
-    this.windArrowEl.style.transform = `rotate(${Math.round((windAngleRad * 180) / Math.PI)}deg)`;
-
-    // 5. Status Pills & Vignettes
-    const pills: string[] = [];
-    if (player.status.restedSec > 0) {
-      pills.push(`<div class="status-pill">Rested (Comfort ${player.status.comfortLevel})</div>`);
+    const biomeText = `${BIOME_NAMES[biome]} • Day ${dayCount}${roomTag}`;
+    if (c.biomeText !== biomeText) {
+      c.biomeText = biomeText;
+      this.biomeEl.textContent = biomeText;
     }
-    if (player.status.wetSec > 0) pills.push(`<div class="status-pill debuff">Wet</div>`);
-    if (player.status.cold) pills.push(`<div class="status-pill debuff">Cold</div>`);
-    if (player.status.freezing) pills.push(`<div class="status-pill debuff">Freezing!</div>`);
-    if (player.status.smoked) pills.push(`<div class="status-pill debuff">Smoked</div>`);
-    if (player.status.corpseRunSec > 0) pills.push(`<div class="status-pill">Corpse Run</div>`);
-    if (player.magicShieldHp > 0) pills.push(`<div class="status-pill">Barrier ${Math.round(player.magicShieldHp)}</div>`);
-    this.statusPillsEl.innerHTML = pills.join("");
+    const totalOnline = 1 + Math.max(remotePlayers.length, connectedPeers);
+    const playersText = `👥 Online: ${totalOnline} [P]`;
+    if (c.playersText !== playersText) {
+      c.playersText = playersText;
+      this.playersBadgeEl.textContent = playersText;
+    }
+    const windDeg = Math.round((windAngleRad * 180) / Math.PI);
+    if (c.windDeg !== windDeg) {
+      c.windDeg = windDeg;
+      this.windArrowEl.style.transform = `rotate(${windDeg}deg)`;
+    }
 
-    this.smokeVignetteEl.classList.toggle("hidden", !player.status.smoked);
-    this.freezeVignetteEl.classList.toggle("hidden", !player.status.freezing);
+    // 5. Status Pills & Vignettes (dirty-checked)
+    const pillsSig = `${player.status.restedSec > 0 ? player.status.comfortLevel : 0}|${player.status.wetSec > 0 ? 1 : 0}|${player.status.cold ? 1 : 0}|${player.status.freezing ? 1 : 0}|${player.status.smoked ? 1 : 0}|${player.status.corpseRunSec > 0 ? 1 : 0}|${Math.round(player.magicShieldHp)}`;
+    if (c.pillsSig !== pillsSig) {
+      c.pillsSig = pillsSig;
+      const pills: string[] = [];
+      if (player.status.restedSec > 0) {
+        pills.push(`<div class="status-pill">Rested (Comfort ${player.status.comfortLevel})</div>`);
+      }
+      if (player.status.wetSec > 0) pills.push(`<div class="status-pill debuff">Wet</div>`);
+      if (player.status.cold) pills.push(`<div class="status-pill debuff">Cold</div>`);
+      if (player.status.freezing) pills.push(`<div class="status-pill debuff">Freezing!</div>`);
+      if (player.status.smoked) pills.push(`<div class="status-pill debuff">Smoked</div>`);
+      if (player.status.corpseRunSec > 0) pills.push(`<div class="status-pill">Corpse Run</div>`);
+      if (player.magicShieldHp > 0) pills.push(`<div class="status-pill">Barrier ${Math.round(player.magicShieldHp)}</div>`);
+      this.statusPillsEl.innerHTML = pills.join("");
+    }
+
+    if (c.smoked !== player.status.smoked) {
+      c.smoked = player.status.smoked;
+      this.smokeVignetteEl.classList.toggle("hidden", !c.smoked);
+    }
+    if (c.freezing !== player.status.freezing) {
+      c.freezing = player.status.freezing;
+      this.freezeVignetteEl.classList.toggle("hidden", !c.freezing);
+    }
 
     // 6. Forsaken Power badge
+    let forsakenText = "[F] No Power";
     if (player.activeForsakenPowerIdx !== null) {
       const b = FORSAKEN_BOSSES[player.activeForsakenPowerIdx];
       const state =
@@ -1031,43 +1164,64 @@ export class HudAndMenus {
           : player.forsakenPowerCooldownSec > 0
             ? `CD ${Math.ceil(player.forsakenPowerCooldownSec)}s`
             : "READY";
-      this.forsakenBadgeEl.textContent = `[F] ${b.powerName}: ${state}`;
-    } else {
-      this.forsakenBadgeEl.textContent = "[F] No Power";
+      forsakenText = `[F] ${b.powerName}: ${state}`;
+    }
+    if (c.forsakenText !== forsakenText) {
+      c.forsakenText = forsakenText;
+      this.forsakenBadgeEl.textContent = forsakenText;
     }
 
     // 7. Context prompt & Boss Bar & Ship Sail HUD
-    if (contextPrompt) {
+    const promptVisible = Boolean(contextPrompt);
+    if (c.promptVisible !== promptVisible) {
+      c.promptVisible = promptVisible;
+      this.promptEl.classList.toggle("hidden", !promptVisible);
+    }
+    if (promptVisible && contextPrompt && c.promptText !== contextPrompt) {
+      c.promptText = contextPrompt;
       this.promptEl.textContent = contextPrompt;
-      this.promptEl.classList.remove("hidden");
-    } else {
-      this.promptEl.classList.add("hidden");
     }
 
+    const bossVisible = Boolean(activeBoss);
+    if (c.bossVisible !== bossVisible) {
+      c.bossVisible = bossVisible;
+      this.bossBarWrapEl.classList.toggle("hidden", !bossVisible);
+    }
     if (activeBoss) {
-      this.bossBarWrapEl.classList.remove("hidden");
-      this.bossNameEl.textContent = activeBoss.def.name.toUpperCase();
-      this.bossFillEl.style.width = `${Math.max(0, (activeBoss.hp / activeBoss.maxHp) * 100)}%`;
-    } else {
-      this.bossBarWrapEl.classList.add("hidden");
+      const bossName = activeBoss.def.name.toUpperCase();
+      if (c.bossName !== bossName) {
+        c.bossName = bossName;
+        this.bossNameEl.textContent = bossName;
+      }
+      const bossPct = Math.round(Math.max(0, (activeBoss.hp / activeBoss.maxHp) * 100) * 2) / 2;
+      if (c.bossPct !== bossPct) {
+        c.bossPct = bossPct;
+        this.bossFillEl.style.width = `${bossPct}%`;
+      }
     }
 
+    const sailVisible = Boolean(player.activeShip);
+    if (c.sailVisible !== sailVisible) {
+      c.sailVisible = sailVisible;
+      this.sailHudEl.classList.toggle("hidden", !sailVisible);
+    }
     if (player.activeShip) {
       const diag = player.activeShip.controller.lastDiagnostics;
-      const chevrons = ["ANCHOR (0)", "OARS (1)", "HALF SAIL (2)", "FULL SAIL (3)"][
-        player.activeShip.controller.sailState
-      ];
-      this.sailHudEl.classList.remove("hidden");
-      this.sailHudEl.innerHTML = `
-        <div style="font-weight:700;color:var(--accent-gold)">⛵ ${player.activeShip.controller.config.name}</div>
-        <div style="font-size:13px">${chevrons}</div>
-        <div style="font-size:12px;color:${diag.isHeadwindDeadzone ? "#ff7b7b" : "#b8e6b8"}">
-          ${diag.isHeadwindDeadzone ? "Headwind! Use Oars (S/W)" : "Wind Catching"}
-        </div>
-        <div style="font-size:11px;color:var(--text-muted)">W/S Sail • A/D Rudder • E Leave</div>
-      `;
-    } else {
-      this.sailHudEl.classList.add("hidden");
+      const sailSig = `${player.activeShip.controller.config.name}|${player.activeShip.controller.sailState}|${diag.isHeadwindDeadzone ? 1 : 0}`;
+      if (c.sailSig !== sailSig) {
+        c.sailSig = sailSig;
+        const chevrons = ["ANCHOR (0)", "OARS (1)", "HALF SAIL (2)", "FULL SAIL (3)"][
+          player.activeShip.controller.sailState
+        ];
+        this.sailHudEl.innerHTML = `
+          <div style="font-weight:700;color:var(--accent-gold)">⛵ ${player.activeShip.controller.config.name}</div>
+          <div style="font-size:13px">${chevrons}</div>
+          <div style="font-size:12px;color:${diag.isHeadwindDeadzone ? "#ff7b7b" : "#b8e6b8"}">
+            ${diag.isHeadwindDeadzone ? "Headwind! Use Oars (S/W)" : "Wind Catching"}
+          </div>
+          <div style="font-size:11px;color:var(--text-muted)">W/S Sail • A/D Rudder • E Leave</div>
+        `;
+      }
     }
 
     // 8. Toasts decay
@@ -1111,37 +1265,54 @@ export class HudAndMenus {
       }
     }
 
+    const size = 156;
+    const scale = 1.6; // meters per pixel
+    const step = 4;
+    let imageUpdated = false;
+
     const zKey = `${Math.round(px / 8)},${Math.round(pz / 8)}`;
     if (zKey !== this.lastMinimapZone) {
+      const firstDraw = this.lastMinimapZone === "";
       this.lastMinimapZone = zKey;
-      const mCtx = this.minimapImageCtx;
-      const size = 156;
-      const scale = 1.6; // meters per pixel
-      const step = 4;
-      for (let y = 0; y < size; y += step) {
-        for (let x = 0; x < size; x += step) {
-          const wx = px + (x - size / 2) * scale;
-          const wz = pz + (y - size / 2) * scale;
-          const czx = Math.floor(wx / 64);
-          const czz = Math.floor(wz / 64);
-          if (!this.exploredZones.has(`${czx},${czz}`)) {
-            mCtx.fillStyle = "#0e1318";
-          } else {
-            const [h, b] = sampler.sampleBiomeAndHeight(wx, wz);
-            mCtx.fillStyle = this.biomeColor(h, b);
-          }
-          mCtx.fillRect(x, y, step, step);
-        }
+      this.minimapRenderCx = px;
+      this.minimapRenderCz = pz;
+      this.minimapRenderRow = 0;
+
+      if (firstDraw) {
+        // Render full minimap once immediately on world entry
+        this.renderMinimapRows(sampler, size, scale, step, size);
+        this.minimapImageCtx.drawImage(this.minimapBackCanvas, 0, 0);
+        this.minimapRenderRow = -1;
+        imageUpdated = true;
       }
     }
 
-    this.minimapCtx.clearRect(0, 0, 156, 156);
+    // Time-slice subsequent minimap updates: 5 rows/frame (~195 samples instead of 1,521 in one frame)
+    if (this.minimapRenderRow >= 0) {
+      this.renderMinimapRows(sampler, size, scale, step, 5);
+      if (this.minimapRenderRow >= size) {
+        this.minimapImageCtx.drawImage(this.minimapBackCanvas, 0, 0);
+        this.minimapRenderRow = -1;
+        imageUpdated = true;
+      }
+    }
+
+    const yawBucket = Math.round((player.yawRad * 180) / Math.PI / 2);
+    let drawKey = `${yawBucket}|${remotePlayers.length}`;
+    for (let i = 0; i < remotePlayers.length; i++) {
+      const rp = remotePlayers[i];
+      drawKey += `|${Math.round(rp.pos.x - px)},${Math.round(rp.pos.z - pz)}`;
+    }
+    if (!imageUpdated && drawKey === this.lastMinimapDrawKey) return;
+    this.lastMinimapDrawKey = drawKey;
+
+    this.minimapCtx.clearRect(0, 0, size, size);
     this.minimapCtx.drawImage(this.minimapImageCanvas, 0, 0);
 
     // Draw remote Vikings on circular minimap
     for (const rp of remotePlayers) {
-      const dx = (rp.pos.x - px) / 1.6;
-      const dz = (rp.pos.z - pz) / 1.6;
+      const dx = (rp.pos.x - px) / scale;
+      const dz = (rp.pos.z - pz) / scale;
       const dist = Math.hypot(dx, dz);
       const maxR = 68;
       const clampedX = dist > maxR ? (dx / dist) * maxR : dx;
@@ -1169,6 +1340,100 @@ export class HudAndMenus {
     this.minimapCtx.restore();
   }
 
+  private renderMinimapRows(
+    sampler: WorldSampler,
+    size: number,
+    scale: number,
+    step: number,
+    maxRows: number
+  ): void {
+    const mCtx = this.minimapBackCtx;
+    const cx = this.minimapRenderCx;
+    const cz = this.minimapRenderCz;
+    let rowsDone = 0;
+    while (this.minimapRenderRow < size && rowsDone < maxRows) {
+      const y = this.minimapRenderRow;
+      const wz = cz + (y - size / 2) * scale;
+      const czz = Math.floor(wz / 64);
+      for (let x = 0; x < size; x += step) {
+        const wx = cx + (x - size / 2) * scale;
+        const czx = Math.floor(wx / 64);
+        if (!this.exploredZones.has(`${czx},${czz}`)) {
+          mCtx.fillStyle = "#0e1318";
+        } else {
+          const [h, b] = sampler.sampleBiomeAndHeight(wx, wz);
+          mCtx.fillStyle = this.biomeColor(h, b);
+        }
+        mCtx.fillRect(x, y, step, step);
+      }
+      this.minimapRenderRow += step;
+      rowsDone++;
+    }
+  }
+
+  private acquirePlayerPlate(idx: number) {
+    let entry = this.playerPlatePool[idx];
+    if (!entry) {
+      const root = document.createElement("div");
+      root.className = "player-hp-plate";
+      root.style.left = "0px";
+      root.style.top = "0px";
+      root.style.willChange = "transform";
+      const nameEl = document.createElement("div");
+      nameEl.className = "p-name";
+      const track = document.createElement("div");
+      track.className = "p-track";
+      const fillEl = document.createElement("div");
+      fillEl.className = "p-fill";
+      track.appendChild(fillEl);
+      root.appendChild(nameEl);
+      root.appendChild(track);
+      this.floatingLayerEl.appendChild(root);
+      entry = { root, nameEl, fillEl, lastName: "", lastPct: -1, visible: true };
+      this.playerPlatePool[idx] = entry;
+    }
+    return entry;
+  }
+
+  private acquireEnemyPlate(idx: number) {
+    let entry = this.enemyPlatePool[idx];
+    if (!entry) {
+      const root = document.createElement("div");
+      root.className = "enemy-hp-plate";
+      root.style.left = "0px";
+      root.style.top = "0px";
+      root.style.willChange = "transform";
+      const nameEl = document.createElement("div");
+      nameEl.className = "e-name";
+      const track = document.createElement("div");
+      track.className = "e-track";
+      const fillEl = document.createElement("div");
+      fillEl.className = "e-fill";
+      track.appendChild(fillEl);
+      root.appendChild(nameEl);
+      root.appendChild(track);
+      this.floatingLayerEl.appendChild(root);
+      entry = { root, nameEl, fillEl, lastName: "", lastColor: "", lastPct: -1, visible: true };
+      this.enemyPlatePool[idx] = entry;
+    }
+    return entry;
+  }
+
+  private acquireDmgFloat(idx: number) {
+    let entry = this.dmgFloatPool[idx];
+    if (!entry) {
+      const root = document.createElement("div");
+      root.className = "float-dmg";
+      root.style.left = "0px";
+      root.style.top = "0px";
+      root.style.willChange = "transform";
+      this.floatingLayerEl.appendChild(root);
+      entry = { root, lastText: "", lastColor: "", visible: true };
+      this.dmgFloatPool[idx] = entry;
+    }
+    return entry;
+  }
+
   private renderFloatingOverlays(
     creatures: Iterable<ActiveCreature>,
     floatingNumbers: FloatingDamageNumber[],
@@ -1177,43 +1442,107 @@ export class HudAndMenus {
   ): void {
     const w = window.innerWidth;
     const h = window.innerHeight;
-    let html = "";
 
+    let pIdx = 0;
     for (const rp of remotePlayers) {
       this.projVec.set(rp.pos.x, rp.pos.y + 2.35, rp.pos.z).project(camera);
       if (this.projVec.z > 1) continue;
-      const sx = (this.projVec.x * 0.5 + 0.5) * w;
-      const sy = (-this.projVec.y * 0.5 + 0.5) * h;
-      const pct = Math.max(0, Math.min(100, (rp.hp / Math.max(1, rp.maxHp)) * 100));
-      html += `<div class="player-hp-plate" style="left:${sx.toFixed(0)}px;top:${sy.toFixed(0)}px">
-        <div class="p-name">${rp.isHost ? "👑 " : ""}${this.escapeHtml(rp.name)}</div>
-        <div class="p-track"><div class="p-fill" style="width:${pct}%"></div></div>
-      </div>`;
+      const sx = Math.round((this.projVec.x * 0.5 + 0.5) * w);
+      const sy = Math.round((-this.projVec.y * 0.5 + 0.5) * h);
+      const pct = Math.round(Math.max(0, Math.min(100, (rp.hp / Math.max(1, rp.maxHp)) * 100)));
+      const label = `${rp.isHost ? "👑 " : ""}${rp.name}`;
+
+      const entry = this.acquirePlayerPlate(pIdx++);
+      if (!entry.visible) {
+        entry.root.style.display = "";
+        entry.visible = true;
+      }
+      entry.root.style.transform = `translate3d(${sx}px, ${sy}px, 0) translate(-50%, -100%)`;
+      if (entry.lastName !== label) {
+        entry.lastName = label;
+        entry.nameEl.textContent = label;
+      }
+      if (entry.lastPct !== pct) {
+        entry.lastPct = pct;
+        entry.fillEl.style.width = `${pct}%`;
+      }
+    }
+    for (let i = pIdx; i < this.playerPlatePool.length; i++) {
+      const e = this.playerPlatePool[i];
+      if (e.visible) {
+        e.root.style.display = "none";
+        e.visible = false;
+      }
     }
 
+    let eIdx = 0;
     for (const c of creatures) {
       if (c.hp >= c.maxHp && c.staggerTimer <= 0) continue;
       if (c.bb.distSq > 900) continue;
       this.projVec.set(c.pos.x, c.pos.y + 1.8 * c.def.scale, c.pos.z).project(camera);
       if (this.projVec.z > 1) continue;
-      const sx = (this.projVec.x * 0.5 + 0.5) * w;
-      const sy = (-this.projVec.y * 0.5 + 0.5) * h;
-      const pct = Math.max(0, Math.min(100, (c.hp / c.maxHp) * 100));
-      html += `<div class="enemy-hp-plate" style="left:${sx.toFixed(0)}px;top:${sy.toFixed(0)}px">
-        <div class="e-name" style="color:${c.staggerTimer > 0 ? "#ffd93b" : "#fff"}">${c.def.name}${c.stars > 0 ? "★".repeat(c.stars) : ""}</div>
-        <div class="e-track"><div class="e-fill" style="width:${pct}%"></div></div>
-      </div>`;
+      const sx = Math.round((this.projVec.x * 0.5 + 0.5) * w);
+      const sy = Math.round((-this.projVec.y * 0.5 + 0.5) * h);
+      const pct = Math.round(Math.max(0, Math.min(100, (c.hp / c.maxHp) * 100)));
+      const label = `${c.def.name}${c.stars > 0 ? "★".repeat(c.stars) : ""}`;
+      const color = c.staggerTimer > 0 ? "#ffd93b" : "#fff";
+
+      const entry = this.acquireEnemyPlate(eIdx++);
+      if (!entry.visible) {
+        entry.root.style.display = "";
+        entry.visible = true;
+      }
+      entry.root.style.transform = `translate3d(${sx}px, ${sy}px, 0) translate(-50%, -100%)`;
+      if (entry.lastName !== label) {
+        entry.lastName = label;
+        entry.nameEl.textContent = label;
+      }
+      if (entry.lastColor !== color) {
+        entry.lastColor = color;
+        entry.nameEl.style.color = color;
+      }
+      if (entry.lastPct !== pct) {
+        entry.lastPct = pct;
+        entry.fillEl.style.width = `${pct}%`;
+      }
+    }
+    for (let i = eIdx; i < this.enemyPlatePool.length; i++) {
+      const e = this.enemyPlatePool[i];
+      if (e.visible) {
+        e.root.style.display = "none";
+        e.visible = false;
+      }
     }
 
+    let dIdx = 0;
     for (const f of floatingNumbers) {
       this.projVec.set(f.x, f.y, f.z).project(camera);
       if (this.projVec.z > 1) continue;
-      const sx = (this.projVec.x * 0.5 + 0.5) * w;
-      const sy = (-this.projVec.y * 0.5 + 0.5) * h;
-      html += `<div class="float-dmg" style="left:${sx.toFixed(0)}px;top:${sy.toFixed(0)}px;color:${f.color}">${f.text}</div>`;
-    }
+      const sx = Math.round((this.projVec.x * 0.5 + 0.5) * w);
+      const sy = Math.round((-this.projVec.y * 0.5 + 0.5) * h);
 
-    this.floatingLayerEl.innerHTML = html;
+      const entry = this.acquireDmgFloat(dIdx++);
+      if (!entry.visible) {
+        entry.root.style.display = "";
+        entry.visible = true;
+      }
+      entry.root.style.transform = `translate3d(${sx}px, ${sy}px, 0) translate(-50%, -50%)`;
+      if (entry.lastText !== f.text) {
+        entry.lastText = f.text;
+        entry.root.textContent = f.text;
+      }
+      if (entry.lastColor !== f.color) {
+        entry.lastColor = f.color;
+        entry.root.style.color = f.color;
+      }
+    }
+    for (let i = dIdx; i < this.dmgFloatPool.length; i++) {
+      const e = this.dmgFloatPool[i];
+      if (e.visible) {
+        e.root.style.display = "none";
+        e.visible = false;
+      }
+    }
   }
 
   private biomeColor(h: number, biome: BiomeId): string {

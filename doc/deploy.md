@@ -10,9 +10,8 @@ pnpm exec tsc --noEmit && pnpm exec vite build --outDir docs --base=./
 If you are connecting to a remote/tunneled signaling server from GitHub Pages, **bake `VITE_SIGNALING_URL` in at build time** (read in [SignalingClient.ts](file:///Users/momo1971/workspace/valheim-web-open-world-rpg-threejs/src/net/SignalingClient.ts#L29-L37)):
 
 ```bash
-VITE_SIGNALING_URL=wss://YOUR-TUNNEL-URL.trycloudflare.com \
-  pnpm exec vite build --outDir docs --base=./
-```
+VITE_SIGNALING_URL=wss://handled-carried-partially-feat.trycloudflare.com pnpm exec vite build --outDir docs --base=./
+```handled-carried-partially-feat
 
 Then commit and push `docs/` to GitHub:
 

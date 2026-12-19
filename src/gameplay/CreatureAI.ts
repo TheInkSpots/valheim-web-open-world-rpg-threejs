@@ -53,12 +53,36 @@ export class CreatureManager {
   private spawnSyncAccum = 0;
   private nextNetId = 500000;
 
+  // Shared GPU geometries, materials & reusable Rapier Ray (eliminates GPU leaks & WASM FinalizationRegistry spikes)
+  private sharedBodyGeo = new THREE.BoxGeometry(0.9, 0.9, 1.2);
+  private sharedHeadGeo = new THREE.BoxGeometry(0.55, 0.5, 0.55);
+  private sharedStarGeo = new THREE.OctahedronGeometry(0.2, 0);
+  private star1Mat = new THREE.MeshBasicMaterial({ color: 0xffd145 });
+  private star2Mat = new THREE.MeshBasicMaterial({ color: 0xff4560 });
+  private creatureMats = new Map<string, THREE.MeshStandardMaterial>();
+  private losRay: RAPIER_TYPES.Ray;
+  private toRemoveIds: number[] = [];
+
   constructor(
     private R: RapierModule,
     private world: RAPIER_TYPES.World,
     private scene: THREE.Scene,
     private streamer: ZoneStreamer
-  ) {}
+  ) {
+    this.losRay = new R.Ray({ x: 0, y: 0, z: 0 }, { x: 0, y: 0, z: 1 });
+  }
+
+  private getCreatureMaterial(def: CreatureDef): THREE.MeshStandardMaterial {
+    let mat = this.creatureMats.get(def.id);
+    if (!mat) {
+      mat = new THREE.MeshStandardMaterial({
+        color: def.color,
+        roughness: 0.78,
+      });
+      this.creatureMats.set(def.id, mat);
+    }
+    return mat;
+  }
 
   public spawnCreature(
     creatureId: string,
@@ -75,31 +99,25 @@ export class CreatureManager {
     const maxHp = Math.round(def.hp * starHpMult);
 
     const grp = new THREE.Group();
-    const mat = new THREE.MeshStandardMaterial({
-      color: def.color,
-      roughness: 0.78,
-    });
-    const body = new THREE.Mesh(
-      new THREE.BoxGeometry(0.9 * def.scale, 0.9 * def.scale, 1.2 * def.scale),
-      mat
-    );
+    const mat = this.getCreatureMaterial(def);
+    const body = new THREE.Mesh(this.sharedBodyGeo, mat);
+    body.scale.setScalar(def.scale);
     body.position.y = 0.65 * def.scale;
     body.castShadow = true;
     grp.add(body);
 
-    const head = new THREE.Mesh(
-      new THREE.BoxGeometry(0.55 * def.scale, 0.5 * def.scale, 0.55 * def.scale),
-      mat
-    );
+    const head = new THREE.Mesh(this.sharedHeadGeo, mat);
+    head.scale.setScalar(def.scale);
     head.position.set(0, 1.05 * def.scale, -0.65 * def.scale);
     head.castShadow = true;
     grp.add(head);
 
     if (stars > 0) {
       const starBadge = new THREE.Mesh(
-        new THREE.OctahedronGeometry(0.2 * def.scale, 0),
-        new THREE.MeshBasicMaterial({ color: stars === 2 ? 0xff4560 : 0xffd145 })
+        this.sharedStarGeo,
+        stars === 2 ? this.star2Mat : this.star1Mat
       );
+      starBadge.scale.setScalar(def.scale);
       starBadge.position.set(0, 1.65 * def.scale, 0);
       grp.add(starBadge);
     }
@@ -188,10 +206,11 @@ export class CreatureManager {
     const runPerception = this.perceptionAccum >= 0.125;
     if (runPerception) this.perceptionAccum %= 0.125;
 
-    for (const c of [...this.creatures.values()]) {
+    this.toRemoveIds.length = 0;
+    for (const c of this.creatures.values()) {
       const distPlayer = Math.hypot(playerPos.x - c.pos.x, playerPos.z - c.pos.z);
       if (distPlayer > 140) {
-        this.removeCreature(c.netId);
+        this.toRemoveIds.push(c.netId);
         continue;
       }
 
@@ -204,13 +223,16 @@ export class CreatureManager {
 
         let sees = false;
         if (d2 <= detectRange * detectRange) {
-          // Raycast to player chest to avoid seeing through walls/terrain
+          // Raycast to player chest to avoid seeing through walls/terrain (reuses preallocated WASM Ray)
           const dist = Math.max(0.1, Math.sqrt(d2));
+          this.losRay.origin.x = c.pos.x;
+          this.losRay.origin.y = c.pos.y + 1.1;
+          this.losRay.origin.z = c.pos.z;
+          this.losRay.dir.x = dx / dist;
+          this.losRay.dir.y = (playerPos.y + 1.1 - (c.pos.y + 1.1)) / dist;
+          this.losRay.dir.z = dz / dist;
           const hit = this.world.castRay(
-            new this.R.Ray(
-              { x: c.pos.x, y: c.pos.y + 1.1, z: c.pos.z },
-              { x: dx / dist, y: (playerPos.y + 1.1 - (c.pos.y + 1.1)) / dist, z: dz / dist }
-            ),
+            this.losRay,
             dist - 0.5,
             true,
             undefined,
@@ -343,6 +365,10 @@ export class CreatureManager {
       c.mesh.rotation.y = c.yawRad;
       // Telegraph visual windup lean
       c.mesh.rotation.x = c.state === AIState.Telegraph ? -0.32 : 0;
+    }
+
+    for (let i = 0; i < this.toRemoveIds.length; i++) {
+      this.removeCreature(this.toRemoveIds[i]);
     }
   }
 

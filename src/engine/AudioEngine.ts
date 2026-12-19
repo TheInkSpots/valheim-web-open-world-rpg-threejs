@@ -141,6 +141,10 @@ export class AudioEngine {
 
       osc.connect(gain);
       gain.connect(this.musicBus);
+      osc.onended = () => {
+        osc.disconnect();
+        gain.disconnect();
+      };
       osc.start(now);
       osc.stop(now + 1.4);
     }, 950);
@@ -246,9 +250,10 @@ export class AudioEngine {
     gain.gain.exponentialRampToValueAtTime(0.0001, now + dur);
 
     const dest = kind === "ui" ? this.uiBus : this.sfxBus;
-    if (worldOffset && this.ctx.createPanner && kind !== "ui") {
-      const panner = this.ctx.createPanner();
-      panner.panningModel = "HRTF";
+    let panner: PannerNode | null = null;
+    if (worldOffset && this.ctx.createPanner && kind !== "ui" && kind !== "footstep") {
+      panner = this.ctx.createPanner();
+      panner.panningModel = "equalpower";
       panner.positionX.value = worldOffset.x;
       panner.positionY.value = worldOffset.y;
       panner.positionZ.value = worldOffset.z;
@@ -260,6 +265,11 @@ export class AudioEngine {
       gain.connect(dest);
     }
 
+    osc.onended = () => {
+      osc.disconnect();
+      gain.disconnect();
+      panner?.disconnect();
+    };
     osc.start(now);
     osc.stop(now + dur + 0.02);
   }

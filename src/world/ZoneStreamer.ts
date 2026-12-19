@@ -136,6 +136,7 @@ export class ZoneStreamer {
   private detailChunks = new Map<string, LoadedChunk>();
   private horizonChunks = new Map<string, LoadedChunk>();
   private pendingRequests = new Map<string, { zoneX: number; zoneZ: number; lodStep: 1 | 4 }>();
+  private incomingChunkQueue: ChunkResult[] = [];
   private colliderMountQueue: Array<{
     zoneX: number;
     zoneZ: number;
@@ -158,13 +159,25 @@ export class ZoneStreamer {
   public sacrificialStonesGroup = new THREE.Group();
   public trophyHookMeshes: THREE.Mesh[] = [];
 
-  // Shared geometries & materials for instancing
+  // Shared geometries & materials for instancing (zero per-chunk GPU material/geometry leaks)
   private trunkGeo = new THREE.CylinderGeometry(0.24, 0.38, 6.2, 6);
   private canopyGeo = new THREE.ConeGeometry(2.3, 5.0, 6);
+  private fallingLogGeo = new THREE.CylinderGeometry(0.32, 0.38, 5.5, 6);
   private trunkMat: THREE.MeshStandardMaterial;
   private pickupGeo = new THREE.DodecahedronGeometry(0.28, 0);
   private pickupMat = new THREE.MeshStandardMaterial({ roughness: 0.72 });
   private oreCubeGeo = new THREE.BoxGeometry(0.5, 0.5, 0.5);
+  private oreMaterials = new Map<string, THREE.MeshStandardMaterial>();
+  private altarBaseGeo = new THREE.CylinderGeometry(3.5, 4.0, 0.7, 8);
+  private altarBowlGeo = new THREE.CylinderGeometry(0.9, 0.6, 1.3, 8);
+  private altarBaseMat = new THREE.MeshStandardMaterial({ color: 0x5c6066, roughness: 0.85 });
+  private altarBowlMats = new Map<number, THREE.MeshStandardMaterial>();
+  private vegvisirGeo = new THREE.BoxGeometry(0.9, 2.5, 0.45);
+  private vegvisirMat = new THREE.MeshStandardMaterial({
+    color: 0x5e6268,
+    emissive: 0x99281d,
+    emissiveIntensity: 0.65,
+  });
   private dummy = new THREE.Object3D();
 
   constructor(
@@ -203,13 +216,16 @@ export class ZoneStreamer {
 
   private initWorkerPool(): void {
     if (typeof Worker === "undefined") return;
-    const count = Math.min(4, Math.max(1, (navigator.hardwareConcurrency || 2) - 1));
+    // Cap at 2 workers to minimize V8 isolate RAM overhead while keeping streaming async
+    const count = Math.min(2, Math.max(1, (navigator.hardwareConcurrency || 2) - 1));
     for (let i = 0; i < count; i++) {
       try {
         const w = new Worker(new URL("../workers/terrain.worker.ts", import.meta.url), {
           type: "module",
         });
-        w.onmessage = (e: MessageEvent<ChunkResult>) => this.applyWorkerChunk(e.data);
+        w.onmessage = (e: MessageEvent<ChunkResult>) => {
+          this.incomingChunkQueue.push(e.data);
+        };
         this.workers.push(w);
       } catch {
         // Fallback to synchronous buildChunkData
@@ -317,7 +333,27 @@ export class ZoneStreamer {
       }
     }
 
-    let budget = this.physicsStreamer.zones.size < 4 ? 9 : 2;
+    // Time-slice incoming worker chunks: mount at most 1 detail chunk + 4 horizon chunks per frame
+    const initialBoot = this.detailChunks.size < 9;
+    let detailBudget = initialBoot ? 4 : 1;
+    let horizonBudget = initialBoot ? 12 : 4;
+    for (let i = 0; i < this.incomingChunkQueue.length && (detailBudget > 0 || horizonBudget > 0); ) {
+      const res = this.incomingChunkQueue[i];
+      if (res.lodStep === 1 && detailBudget > 0) {
+        this.incomingChunkQueue.splice(i, 1);
+        this.applyWorkerChunk(res);
+        detailBudget--;
+      } else if (res.lodStep === 4 && horizonBudget > 0) {
+        this.incomingChunkQueue.splice(i, 1);
+        this.applyWorkerChunk(res);
+        horizonBudget--;
+      } else {
+        i++;
+      }
+    }
+
+    // Time-slice Rapier heightfield & ore voxel BVH mounting: 1 per frame during exploration
+    let budget = this.physicsStreamer.zones.size < 4 ? 9 : 1;
     while (this.colliderMountQueue.length > 0 && budget > 0) {
       const item = this.colliderMountQueue.shift()!;
       const chunk = this.detailChunks.get(item.key);
@@ -327,6 +363,19 @@ export class ZoneStreamer {
           this.remountOrePhysics(ore);
         }
         budget--;
+      }
+    }
+
+    // 12m zone-boundary hysteresis deadzone: prevents flip-flopping on 64m seams (e.g. x = 0)
+    if (this.lastCenterZoneX !== 999999) {
+      const centerX = (this.lastCenterZoneX + 0.5) * ZONE_SIZE;
+      const centerZ = (this.lastCenterZoneZ + 0.5) * ZONE_SIZE;
+      const deadzoneLimit = ZONE_SIZE * 0.5 + 12;
+      if (
+        Math.abs(playerX - centerX) <= deadzoneLimit &&
+        Math.abs(playerZ - centerZ) <= deadzoneLimit
+      ) {
+        return;
       }
     }
 
@@ -520,7 +569,7 @@ export class ZoneStreamer {
     if (oldDetail) this.unloadChunk(oldDetail);
     this.detailChunks.set(key, chunk);
 
-    this.populateDetailChunkProps(chunk);
+    this.populateDetailChunkProps(chunk, res.placements);
 
     if (dx <= 1 && dz <= 1 && res.rapierHeights) {
       this.colliderMountQueue.push({
@@ -539,8 +588,45 @@ export class ZoneStreamer {
     }
   }
 
-  private populateDetailChunkProps(chunk: LoadedChunk): void {
-    const placements = generateZonePlacements(chunk.zoneX, chunk.zoneZ, this.sampler);
+  private getOreMaterial(oreKind: string): THREE.MeshStandardMaterial {
+    let mat = this.oreMaterials.get(oreKind);
+    if (!mat) {
+      const oreColor =
+        oreKind === "copper_ore"
+          ? 0xb87333
+          : oreKind === "tin_ore"
+            ? 0xc8d0d8
+            : oreKind === "silver_ore"
+              ? 0xe2ebff
+              : oreKind === "black_marble"
+                ? 0x2c303a
+                : 0xd95626;
+      mat = new THREE.MeshStandardMaterial({ color: oreColor, roughness: 0.65, metalness: 0.35 });
+      this.oreMaterials.set(oreKind, mat);
+    }
+    return mat;
+  }
+
+  private getAltarBowlMaterial(bossIndex: number): THREE.MeshStandardMaterial {
+    let mat = this.altarBowlMats.get(bossIndex);
+    if (!mat) {
+      const boss = FORSAKEN_BOSSES[bossIndex];
+      mat = new THREE.MeshStandardMaterial({
+        color: boss.color,
+        emissive: boss.color,
+        emissiveIntensity: 0.45,
+      });
+      this.altarBowlMats.set(bossIndex, mat);
+    }
+    return mat;
+  }
+
+  private populateDetailChunkProps(
+    chunk: LoadedChunk,
+    precomputedPlacements?: ZonePlacementData | null
+  ): void {
+    const placements =
+      precomputedPlacements ?? generateZonePlacements(chunk.zoneX, chunk.zoneZ, this.sampler);
     chunk.placements = placements;
 
     const liveTrees = placements.trees.filter((t) => !this.choppedTreeIds.has(t.zdoId));
@@ -682,19 +768,9 @@ export class ZoneStreamer {
       }
       if (voxels.size === 0) continue;
 
-      const oreColor =
-        ore.oreKind === "copper_ore"
-          ? 0xb87333
-          : ore.oreKind === "tin_ore"
-            ? 0xc8d0d8
-            : ore.oreKind === "silver_ore"
-              ? 0xe2ebff
-              : ore.oreKind === "black_marble"
-                ? 0x2c303a
-                : 0xd95626;
       const im = new THREE.InstancedMesh(
         this.oreCubeGeo,
-        new THREE.MeshStandardMaterial({ color: oreColor, roughness: 0.65, metalness: 0.35 }),
+        this.getOreMaterial(ore.oreKind),
         voxels.size
       );
       im.castShadow = true;
@@ -707,22 +783,14 @@ export class ZoneStreamer {
     }
 
     for (const alt of placements.altars) {
-      const boss = FORSAKEN_BOSSES[alt.bossIndex];
       const grp = new THREE.Group();
       grp.position.set(alt.x, alt.y, alt.z);
-      const base = new THREE.Mesh(
-        new THREE.CylinderGeometry(3.5, 4.0, 0.7, 8),
-        new THREE.MeshStandardMaterial({ color: 0x5c6066, roughness: 0.85 })
-      );
+      const base = new THREE.Mesh(this.altarBaseGeo, this.altarBaseMat);
       base.position.y = 0.35;
       grp.add(base);
       const bowl = new THREE.Mesh(
-        new THREE.CylinderGeometry(0.9, 0.6, 1.3, 8),
-        new THREE.MeshStandardMaterial({
-          color: boss.color,
-          emissive: boss.color,
-          emissiveIntensity: 0.45,
-        })
+        this.altarBowlGeo,
+        this.getAltarBowlMaterial(alt.bossIndex)
       );
       bowl.position.y = 1.1;
       grp.add(bowl);
@@ -731,14 +799,7 @@ export class ZoneStreamer {
     }
 
     for (const veg of placements.vegvisirs) {
-      const mesh = new THREE.Mesh(
-        new THREE.BoxGeometry(0.9, 2.5, 0.45),
-        new THREE.MeshStandardMaterial({
-          color: 0x5e6268,
-          emissive: 0x99281d,
-          emissiveIntensity: 0.65,
-        })
-      );
+      const mesh = new THREE.Mesh(this.vegvisirGeo, this.vegvisirMat);
       mesh.position.set(veg.x, veg.y + 1.25, veg.z);
       mesh.castShadow = true;
       this.scene.add(mesh);
@@ -871,10 +932,8 @@ export class ZoneStreamer {
       true
     );
 
-    const logMesh = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.32 * tree.data.scale, 0.38 * tree.data.scale, logLen, 6),
-      this.trunkMat
-    );
+    const logMesh = new THREE.Mesh(this.fallingLogGeo, this.trunkMat);
+    logMesh.scale.setScalar(tree.data.scale);
     logMesh.castShadow = true;
     logMesh.receiveShadow = true;
     this.scene.add(logMesh);
@@ -955,9 +1014,26 @@ export class ZoneStreamer {
   public dispose(): void {
     for (const w of this.workers) w.terminate();
     this.workers = [];
+    this.incomingChunkQueue = [];
     for (const c of this.detailChunks.values()) this.unloadChunk(c);
     for (const c of this.horizonChunks.values()) this.unloadChunk(c);
     this.detailChunks.clear();
     this.horizonChunks.clear();
+    this.trunkGeo.dispose();
+    this.canopyGeo.dispose();
+    this.fallingLogGeo.dispose();
+    this.pickupGeo.dispose();
+    this.oreCubeGeo.dispose();
+    this.altarBaseGeo.dispose();
+    this.altarBowlGeo.dispose();
+    this.vegvisirGeo.dispose();
+    this.trunkMat.dispose();
+    this.pickupMat.dispose();
+    this.altarBaseMat.dispose();
+    this.vegvisirMat.dispose();
+    for (const m of this.oreMaterials.values()) m.dispose();
+    for (const m of this.altarBowlMats.values()) m.dispose();
+    this.oreMaterials.clear();
+    this.altarBowlMats.clear();
   }
 }

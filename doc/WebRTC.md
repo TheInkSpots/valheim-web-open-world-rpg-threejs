@@ -1,4 +1,5 @@
 ## 1. Network Topology & Connection Lifecycle
+https://theinkspots.github.io/valheim-web-open-world-rpg-threejs/?ws=wss://kent-she-naturally-cardiac.trycloudflare.com
 
 To support 10 players in the browser without dedicated game-server hosting costs, Valheim Web Edition uses a **Host-Authoritative Star Topology** over WebRTC.
 

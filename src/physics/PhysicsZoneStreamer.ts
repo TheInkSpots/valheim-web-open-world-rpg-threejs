@@ -42,11 +42,12 @@ export class PhysicsZoneStreamer {
       this.world.removeCollider(existing.terrainCollider, false);
     }
 
+    const scaleVec = new this.R.Vector3(ZONE_SIZE, 1.0, ZONE_SIZE);
     const colliderDesc = this.R.ColliderDesc.heightfield(
       ZONE_SIZE,
       ZONE_SIZE,
       rapierHeights,
-      new this.R.Vector3(ZONE_SIZE, 1.0, ZONE_SIZE)
+      scaleVec
     )
       .setTranslation(
         zoneX * ZONE_SIZE + ZONE_SIZE * 0.5,
@@ -63,6 +64,9 @@ export class PhysicsZoneStreamer {
       );
 
     const terrainCollider = this.world.createCollider(colliderDesc);
+    if (typeof (scaleVec as unknown as { free?: () => void }).free === "function") {
+      (scaleVec as unknown as { free: () => void }).free();
+    }
     const zone: ActivePhysicsZone = {
       key,
       terrainCollider,
@@ -92,10 +96,8 @@ export class PhysicsZoneStreamer {
       return null;
     }
 
-    const voxelDesc = this.R.ColliderDesc.voxels(
-      occupiedGridCoords,
-      new this.R.Vector3(voxelSize, voxelSize, voxelSize)
-    )
+    const voxelScale = new this.R.Vector3(voxelSize, voxelSize, voxelSize);
+    const voxelDesc = this.R.ColliderDesc.voxels(occupiedGridCoords, voxelScale)
       .setTranslation(origin.x, origin.y, origin.z)
       .setFriction(0.8)
       .setCollisionGroups(
@@ -106,6 +108,9 @@ export class PhysicsZoneStreamer {
       );
 
     const collider = this.world.createCollider(voxelDesc);
+    if (typeof (voxelScale as unknown as { free?: () => void }).free === "function") {
+      (voxelScale as unknown as { free: () => void }).free();
+    }
     zone.oreColliders.set(zdoId, collider);
     return collider;
   }
