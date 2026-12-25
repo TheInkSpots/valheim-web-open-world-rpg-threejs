@@ -172,9 +172,76 @@ async function run() {
     });
     await page.keyboard.press("Tab");
     await page.waitForSelector("[data-craft='hammer']", { state: "visible" });
+    await page.waitForSelector("[data-equip-slot='chest']", { state: "visible" });
+    await page.waitForSelector("#btn-sort-bag", { state: "visible" });
+    // Verify Inventory drag-and-drop swap (slot 0 <-> slot 2)
+    const dndOk = await page.evaluate(() => {
+      const app = window.__VALHEIM_DEBUG__.getApp();
+      const s0 = app.inventory.slots[0]?.itemId;
+      const s2 = app.inventory.slots[2]?.itemId;
+      app.inventory.moveOrMergeSlot(0, 2);
+      const ok = app.inventory.slots[0]?.itemId === s2 && app.inventory.slots[2]?.itemId === s0;
+      app.inventory.moveOrMergeSlot(0, 2); // restore
+      return ok;
+    });
+    if (!dndOk) throw new Error("Inventory drag-and-drop moveOrMergeSlot failed");
     await page.click("[data-craft='stone_axe']");
     await page.click("[data-craft='hammer']");
     await page.screenshot({ path: resolve(SCREENSHOT_DIR, "03-inventory-craft.png") });
+    await page.click("#btn-close-modal");
+
+    // Verify Torch lighting (equip torch -> torchLight visible & intensity > 8)
+    const torchOk = await page.evaluate(() => {
+      const app = window.__VALHEIM_DEBUG__.getApp();
+      const tIdx = app.inventory.slots.findIndex((s) => s?.itemId === "torch");
+      if (tIdx < 0) return false;
+      app.inventory.moveOrMergeSlot(tIdx, 7);
+      app.inventory.selectHotbar(7);
+      app.player.updateVisualRig(0.016, app.charPhysics.currPos, 0);
+      const ok = app.player.torchLight.visible && app.player.torchLight.intensity > 8;
+      app.inventory.selectHotbar(0);
+      return ok;
+    });
+    if (!torchOk) throw new Error("Torch PointLight did not illuminate when equipped");
+
+    // Verify [E] Workbench interaction + Door hinge & walk-through + camera-crosshair building preview
+    const v3Checks = await page.evaluate(() => {
+      const app = window.__VALHEIM_DEBUG__.getApp();
+      const pos = app.charPhysics.currPos;
+      const g = (x, z) => app.streamer.sampler.sampleBiomeAndHeight(x, z)[0];
+      // 1. Place Workbench next to player & check [E] prompt
+      const wbPos = { x: pos.x + 1.5, y: g(pos.x + 1.5, pos.z) + 0.55, z: pos.z };
+      app.building.placePiece(1, wbPos, 0);
+      const prompt = app.computeContextPrompt(pos);
+      const wbPromptOk = Boolean(prompt && prompt.includes("Workbench"));
+      // 2. Place Wood Door & toggle open -> solid collider disabled so player walks straight through!
+      const doorRes = app.building.placePiece(7, { x: pos.x, y: g(pos.x, pos.z - 2.2) + 1.0, z: pos.z - 2.2 }, 0);
+      const doorRec = app.building.buildings.get(doorRes.zdoId);
+      const closedEnabled = doorRec.collider.isEnabled();
+      app.building.toggleDoor(doorRes.zdoId, true);
+      const openEnabled = doorRec.collider.isEnabled();
+      // Clean up temporary door so buildingCount stays deterministic
+      app.building.removePiece(doorRes.zdoId);
+      // 3. Verify camera-crosshair build preview sits on ground within 10m
+      app.gameRenderer.camera.getWorldDirection(app.camDirTmp);
+      const prev = app.building.computePlacementPreview(
+        app.gameRenderer.camera.position,
+        app.camDirTmp,
+        (x, z) => g(x, z),
+        () => 0,
+        pos,
+        true
+      );
+      const dist = Math.hypot(prev.pos.x - pos.x, prev.pos.z - pos.z);
+      return { wbPromptOk, closedEnabled, openEnabled, previewValid: prev.valid, previewDist: dist };
+    });
+    console.log("V3 CHECKS (Workbench/Door/Build/Torch):", JSON.stringify(v3Checks));
+    if (!v3Checks.wbPromptOk || !v3Checks.closedEnabled || v3Checks.openEnabled || !v3Checks.previewValid || v3Checks.previewDist > 11) {
+      throw new Error(`V3 checks failed: ${JSON.stringify(v3Checks)}`);
+    }
+    // Press [E] to actually open Workbench crafting modal!
+    await page.keyboard.press("KeyE");
+    await page.waitForSelector("[data-craft='wood_shield']", { state: "visible" });
     await page.click("#btn-close-modal");
 
     // Eat 2 more distinct foods to fill all 3 food slots
@@ -365,6 +432,47 @@ async function run() {
     );
     const clientAfterSync = JSON.parse(await clientPage.evaluate(() => window.render_game_to_text()));
     console.log("WEBRTC CLIENT SYNCED:", JSON.stringify(clientAfterSync));
+
+    // Test Guest killing a Host-synced bot via _rpc_request_enemy_damage!
+    const botNetId = await hostPage.evaluate(() => {
+      const app = window.__VALHEIM_DEBUG__.getApp();
+      const guestRp = [...app.remotePeers.values()][0];
+      const gx = guestRp ? guestRp.pos.x : 1.3;
+      const gz = guestRp ? guestRp.pos.z : 6.5;
+      const gy = app.streamer.sampler.sampleHeightOnly(gx, gz - 1.4);
+      const c = app.creatures.spawnCreature("greyling", { x: gx, y: gy, z: gz - 1.4 }, 0);
+      c.hp = 20;
+      const { enemies } = app.buildHostEntitySnapshots();
+      app.network.broadcastEnemySnapshot(enemies, undefined, true);
+      return c.netId;
+    });
+    await clientPage.waitForFunction(
+      (id) => window.__VALHEIM_DEBUG__.getApp().creatures.creatures.has(id),
+      botNetId,
+      { timeout: 8000 }
+    );
+    // Guest strikes the synced Greyling -> Host receives _rpc_request_enemy_damage, kills it & syncs death back!
+    await clientPage.evaluate((id) => {
+      const app = window.__VALHEIM_DEBUG__.getApp();
+      const c = app.creatures.creatures.get(id);
+      const p = app.charPhysics.currPos;
+      const dx = c.pos.x - p.x;
+      const dz = c.pos.z - p.z;
+      const len = Math.max(0.01, Math.hypot(dx, dz));
+      app.inventory.selectHotbar(0); // Stone Axe
+      app.combat.performPrimaryOrSecondaryAttack(app.player, p, { x: dx / len, z: dz / len }, true);
+    }, botNetId);
+    await hostPage.waitForFunction(
+      (id) => !window.__VALHEIM_DEBUG__.getApp().creatures.creatures.has(id),
+      botNetId,
+      { timeout: 8000 }
+    );
+    await clientPage.waitForFunction(
+      (id) => !window.__VALHEIM_DEBUG__.getApp().creatures.creatures.has(id),
+      botNetId,
+      { timeout: 8000 }
+    );
+    console.log("GUEST KILLED HOST BOT OVER WEBRTC P2P PASSED! netId=", botNetId);
 
     await hostPage.screenshot({ path: resolve(SCREENSHOT_DIR, "07-coop-host.png") });
     await clientPage.screenshot({ path: resolve(SCREENSHOT_DIR, "08-coop-client.png") });

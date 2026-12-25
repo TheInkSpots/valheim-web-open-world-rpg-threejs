@@ -347,6 +347,7 @@ export type StationType =
   | "hand"
   | "workbench"
   | "forge"
+  | "stonecutter"
   | "campfire"
   | "cauldron"
   | "artisan"

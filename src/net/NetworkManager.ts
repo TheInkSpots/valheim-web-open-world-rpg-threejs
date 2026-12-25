@@ -254,6 +254,7 @@ export class NetworkManager {
   private syncAccum = 0;
   private rosterAccum = 0;
   private clockAccum = 0;
+  private lastEnemyCount = 0;
   private lastSentFlags = -1;
   private lastSentPublicSig = "";
   private localProjSeq = 0;
@@ -1483,6 +1484,22 @@ export class NetworkManager {
     }
   }
 
+  public requestEnemyParry(netId: number, duration = 1.5): void {
+    if (this.role !== "client") return;
+    const hostLink = this.peers.get(1);
+    if (hostLink) {
+      this.sendRpc(hostLink, "_rpc_request_enemy_parry", [gdInt(netId), gdFloat(duration)], GodotTransferChannel.RELIABLE);
+    }
+  }
+
+  public grantLootToPeer(peerId: number, itemId: string, amount: number): void {
+    if (this.role !== "host" || amount <= 0) return;
+    const link = this.peers.get(peerId);
+    if (link) {
+      this.sendRpc(link, "_rpc_grant_loot", [itemId, gdInt(amount)], GodotTransferChannel.RELIABLE);
+    }
+  }
+
   public requestSummonBoss(bossId: string, pos: { x: number; y: number; z: number }): void {
     if (this.role !== "client") return;
     const hostLink = this.peers.get(1);
@@ -1636,7 +1653,10 @@ export class NetworkManager {
       }
       if (getHostEntities && this.syncAccum === 0) {
         const { enemies, ships } = getHostEntities();
-        if (enemies.length > 0) this.broadcastEnemySnapshot(enemies);
+        if (enemies.length > 0 || this.lastEnemyCount > 0) {
+          this.broadcastEnemySnapshot(enemies, undefined, enemies.length === 0);
+          this.lastEnemyCount = enemies.length;
+        }
         if (ships.length > 0) this.broadcastShipSnapshot(ships);
       }
     }

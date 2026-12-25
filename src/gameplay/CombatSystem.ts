@@ -42,6 +42,24 @@ export class CombatSystem {
   public bowDrawing = false;
   public bowCharge = 0;
 
+  // Network hooks for Guest -> Host authoritative bot damage/parry (matches Godot pack_damage_data)
+  public isAuthorityFn: () => boolean = () => true;
+  public onNetworkEnemyDamage?: (netId: number, payload: {
+    amount: number;
+    damageType: DamageType;
+    stagger: number;
+    knockback: number;
+    dirX: number;
+    dirZ: number;
+    isRanged: boolean;
+    isChop: boolean;
+    isPickaxe: boolean;
+    toolTier: number;
+    isCrit: boolean;
+    sourceName: string;
+  }) => void;
+  public onNetworkEnemyParry?: (netId: number, duration: number) => void;
+
   // Shared projectile geometries & materials (zero GPU buffer leaks)
   private fireballGeo = new THREE.SphereGeometry(0.28, 8, 8);
   private arrowGeo = new THREE.CylinderGeometry(0.04, 0.04, 0.75, 5);
@@ -165,6 +183,7 @@ export class CombatSystem {
     let landedHit = false;
 
     // 1. Check enemies
+    const isAuthority = this.isAuthorityFn();
     for (const c of [...this.creatures.creatures.values()]) {
       const dist = Math.hypot(c.pos.x - hitX, c.pos.z - hitZ);
       if (dist <= weapon.range * 0.75 + c.def.scale * 0.6) {
@@ -178,23 +197,43 @@ export class CombatSystem {
           staggered,
           comboMult
         );
-        c.hp -= finalDamage;
-        c.pos.x += forwardXZ.x * weapon.knockback * 0.14;
-        c.pos.z += forwardXZ.z * weapon.knockback * 0.14;
-        if (comboMult >= 1.8 && c.hp > 0) {
-          this.creatures.staggerCreature(c.netId, 1.5);
-        } else if (c.hp > 0) {
-          c.rig.playOneShot("Hit_Front");
-        }
 
         const color = staggered ? "#ffd93b" : modifierLabel === "weak" ? "#ff9f3b" : modifierLabel === "resist" ? "#9ca3af" : "#ffffff";
         this.spawnDamageNumber(c.pos.x, c.pos.y + 1.7, c.pos.z, `${finalDamage}${staggered ? "!" : ""}`, color);
         player.stats.gainSkillXp(weapon.skill, 2.5, player.status.restedSec > 0);
         landedHit = true;
 
-        if (c.hp <= 0) {
-          this.grantCreatureLoot(c, player);
-          this.creatures.removeCreature(c.netId);
+        if (!isAuthority && this.onNetworkEnemyDamage) {
+          // Guest sends authoritative damage RPC to Host (Godot or Three.js) + immediate local visual hit feedback
+          c.rig.playOneShot(comboMult >= 1.8 ? "Hit_Stagger" : "Hit_Front");
+          c.hp = Math.max(1, c.hp - finalDamage);
+          this.onNetworkEnemyDamage(c.netId, {
+            amount: finalDamage,
+            damageType: weapon.damageType,
+            stagger: comboMult >= 1.8 ? finalDamage * 1.5 : finalDamage * 0.5,
+            knockback: weapon.knockback,
+            dirX: forwardXZ.x,
+            dirZ: forwardXZ.z,
+            isRanged: false,
+            isChop: Boolean(weapon.chopDamage),
+            isPickaxe: Boolean(weapon.pickaxeDamage),
+            toolTier: weapon.toolTier ?? 0,
+            isCrit: staggered || comboMult >= 1.8,
+            sourceName: player.name,
+          });
+        } else {
+          c.hp -= finalDamage;
+          c.pos.x += forwardXZ.x * weapon.knockback * 0.14;
+          c.pos.z += forwardXZ.z * weapon.knockback * 0.14;
+          if (comboMult >= 1.8 && c.hp > 0) {
+            this.creatures.staggerCreature(c.netId, 1.5);
+          } else if (c.hp > 0) {
+            c.rig.playOneShot("Hit_Front");
+          }
+          if (c.hp <= 0) {
+            this.grantCreatureLoot(c, player);
+            this.creatures.removeCreature(c.netId);
+          }
         }
       }
     }
@@ -214,8 +253,6 @@ export class CombatSystem {
           staggered,
           comboMult
         );
-        const res = this.bossSystem.damageBoss(finalDamage);
-        if (!res.killed) b.rig.playOneShot("Hit_Front");
         this.spawnDamageNumber(
           b.pos.x,
           b.pos.y + 2.4,
@@ -226,11 +263,31 @@ export class CombatSystem {
         player.stats.gainSkillXp(weapon.skill, 3.5, player.status.restedSec > 0);
         landedHit = true;
 
-        if (res.killed && res.def) {
-          player.inventory.addItem(res.def.unlockDrop, 1);
-          player.inventory.addItem(res.def.trophyItem, 1);
-          this.audio.playSfx("boss", playerPos);
-          player.onToast?.(`Defeated ${res.def.name}! Obtained ${res.def.unlockDrop.replace("_", " ")} & Trophy!`);
+        if (!isAuthority && this.onNetworkEnemyDamage) {
+          b.rig.playOneShot("Hit_Front");
+          this.onNetworkEnemyDamage(b.netId, {
+            amount: finalDamage,
+            damageType: weapon.damageType,
+            stagger: finalDamage * 0.5,
+            knockback: weapon.knockback,
+            dirX: forwardXZ.x,
+            dirZ: forwardXZ.z,
+            isRanged: false,
+            isChop: Boolean(weapon.chopDamage),
+            isPickaxe: Boolean(weapon.pickaxeDamage),
+            toolTier: weapon.toolTier ?? 0,
+            isCrit: staggered,
+            sourceName: player.name,
+          });
+        } else {
+          const res = this.bossSystem.damageBoss(finalDamage);
+          if (!res.killed) b.rig.playOneShot("Hit_Front");
+          if (res.killed && res.def) {
+            player.inventory.addItem(res.def.unlockDrop, 1);
+            player.inventory.addItem(res.def.trophyItem, 1);
+            this.audio.playSfx("boss", playerPos);
+            player.onToast?.(`Defeated ${res.def.name}! Obtained ${res.def.unlockDrop.replace("_", " ")} & Trophy!`);
+          }
         }
       }
     }
@@ -435,6 +492,9 @@ export class CombatSystem {
 
       if (isParry && attackerCreature) {
         this.creatures.staggerCreature(attackerCreature.netId, 1.5);
+        if (!this.isAuthorityFn() && this.onNetworkEnemyParry) {
+          this.onNetworkEnemyParry(attackerCreature.netId, 1.5);
+        }
         this.audio.playSfx("parry", attackerPos || player.meshGroup.position);
         this.cameraRig.addTrauma(0.5);
         this.cameraRig.triggerHitStop(0.06, 0.06);
@@ -513,6 +573,7 @@ export class CombatSystem {
       p.pos.z += p.vel.z * dt;
       p.mesh.position.set(p.pos.x, p.pos.y, p.pos.z);
 
+      const isAuth = this.isAuthorityFn();
       let hitSomething = false;
       for (const c of [...this.creatures.creatures.values()]) {
         const radius = (p.isFireball ? 3.2 : 0.9) + c.def.scale * 0.5;
@@ -525,11 +586,30 @@ export class CombatSystem {
             c.def.resistances,
             c.staggerTimer > 0
           );
-          c.hp -= finalDamage;
           this.spawnDamageNumber(c.pos.x, c.pos.y + 1.8, c.pos.z, `${finalDamage}`, "#ffdd55");
-          if (c.hp <= 0) {
-            this.grantCreatureLoot(c, player);
-            this.creatures.removeCreature(c.netId);
+          if (!isAuth && this.onNetworkEnemyDamage) {
+            c.rig.playOneShot("Hit_Front");
+            const vLen = Math.max(0.01, Math.hypot(p.vel.x, p.vel.z));
+            this.onNetworkEnemyDamage(c.netId, {
+              amount: finalDamage,
+              damageType: p.damageType,
+              stagger: finalDamage * 0.4,
+              knockback: 3,
+              dirX: p.vel.x / vLen,
+              dirZ: p.vel.z / vLen,
+              isRanged: true,
+              isChop: false,
+              isPickaxe: false,
+              toolTier: 0,
+              isCrit: false,
+              sourceName: player.name,
+            });
+          } else {
+            c.hp -= finalDamage;
+            if (c.hp <= 0) {
+              this.grantCreatureLoot(c, player);
+              this.creatures.removeCreature(c.netId);
+            }
           }
           hitSomething = true;
           if (!p.isFireball) break;
@@ -539,11 +619,29 @@ export class CombatSystem {
       if (this.bossSystem.activeBoss) {
         const b = this.bossSystem.activeBoss;
         if (Math.hypot(b.pos.x - p.pos.x, b.pos.z - p.pos.z) <= b.def.scale + 1.2) {
-          const res = this.bossSystem.damageBoss(p.damage);
           this.spawnDamageNumber(b.pos.x, b.pos.y + 2.4, b.pos.z, `${p.damage}`, "#ffd166");
-          if (res.killed && res.def) {
-            player.inventory.addItem(res.def.unlockDrop, 1);
-            player.inventory.addItem(res.def.trophyItem, 1);
+          if (!isAuth && this.onNetworkEnemyDamage) {
+            b.rig.playOneShot("Hit_Front");
+            this.onNetworkEnemyDamage(b.netId, {
+              amount: p.damage,
+              damageType: p.damageType,
+              stagger: p.damage * 0.4,
+              knockback: 3,
+              dirX: 0,
+              dirZ: -1,
+              isRanged: true,
+              isChop: false,
+              isPickaxe: false,
+              toolTier: 0,
+              isCrit: false,
+              sourceName: player.name,
+            });
+          } else {
+            const res = this.bossSystem.damageBoss(p.damage);
+            if (res.killed && res.def) {
+              player.inventory.addItem(res.def.unlockDrop, 1);
+              player.inventory.addItem(res.def.trophyItem, 1);
+            }
           }
           hitSomething = true;
         }

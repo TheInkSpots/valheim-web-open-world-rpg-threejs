@@ -95,6 +95,9 @@ export class HudAndMenus {
   private nextToastId = 1;
   private controlsHelpVisible = true;
   private selectedBuildCategory: BuildCategory | "All" = "All";
+  private invFilter: "all" | "gear" | "food" | "mat" = "all";
+  private invRightTab: "craft" | "skills" = "craft";
+  private activeStationContext: { id: StationType; name: string } | null = null;
   private activeChest: ChestContainerState | null = null;
   private exploredZones = new Set<string>();
   private mapPins: MapPin[] = [];
@@ -505,10 +508,17 @@ export class HudAndMenus {
     connectedPeers?: number,
     chest?: ChestContainerState,
     playersList?: RemotePlayerHudInfo[],
-    worldSeed?: string
+    worldSeed?: string,
+    stationContext?: { id: StationType; name: string } | null
   ): void {
     this.activeModal = modal;
     if (chest) this.activeChest = chest;
+    if (modal === "inventory") {
+      this.activeStationContext = stationContext ?? null;
+      if (stationContext) this.invRightTab = "craft";
+    } else {
+      this.activeStationContext = null;
+    }
     this.cb.onModalChanged(modal);
 
     if (modal === "none") {
@@ -753,13 +763,43 @@ export class HudAndMenus {
   }
 
   public renderInventoryModal(player: PlayerController, stations: Set<StationType>): void {
+    // 3-Column Valheim Inventory & Crafting UI matching Godot InventoryScreen with HTML5 Drag-and-Drop
     const inv = player.inventory;
     const weight = inv.getTotalWeight();
     const maxWeight = Math.round(player.stats.getStat("carryWeight"));
+    const weightPct = Math.min(100, Math.round((weight / Math.max(1, maxWeight)) * 100));
+
+    const equipDefs: Array<{ key: "head" | "chest" | "cape" | "utility" | "weapon" | "shield"; label: string; itemId: string | null }> = [
+      { key: "head", label: "HEAD", itemId: inv.equippedHeadId },
+      { key: "chest", label: "CHEST", itemId: inv.equippedChestId },
+      { key: "cape", label: "CAPE", itemId: inv.equippedCapeId },
+      { key: "weapon", label: "MAIN", itemId: inv.equippedWeaponId },
+      { key: "shield", label: "OFF", itemId: inv.equippedShieldId },
+      { key: "utility", label: "UTIL", itemId: inv.equippedUtilityId },
+    ];
+    const equipHtml = equipDefs
+      .map((eq) => {
+        const def = eq.itemId ? ITEMS[eq.itemId] : null;
+        return `<button class="inv-slot" data-equip-slot="${eq.key}" title="${def ? `${def.name} (Click to unequip)` : `${eq.label} slot (Drag item here)`}" style="width:62px;height:62px;position:relative;border-color:${def ? "#f0c26b" : "#5a4d3a"};background:${def ? "rgba(60,44,24,0.92)" : "rgba(20,16,13,0.86)"}">
+          <span style="position:absolute;top:2px;left:3px;font-size:9px;color:#b8a98e;font-weight:700">${eq.label}</span>
+          ${def ? this.renderItemIconHtml(def, 32) : `<span style="font-size:10px;color:#6e6250">--</span>`}
+        </button>`;
+      })
+      .join("");
+
+    const matchesFilter = (itemId: string): boolean => {
+      if (this.invFilter === "all") return true;
+      const d = ITEMS[itemId];
+      if (!d) return true;
+      if (this.invFilter === "gear") return Boolean(d.weapon || d.shield || d.armor || d.category === "tool" || d.category === "ammo");
+      if (this.invFilter === "food") return Boolean(d.food || d.category === "mead");
+      return d.category === "resource" || d.category === "trophy" || d.category === "key";
+    };
 
     const bagHtml = inv.slots
       .map((s, idx) => {
         const def = s ? ITEMS[s.itemId] : null;
+        const dimmed = s && !matchesFilter(s.itemId);
         const equipped =
           s &&
           (inv.equippedWeaponId === s.itemId ||
@@ -768,61 +808,124 @@ export class HudAndMenus {
             inv.equippedChestId === s.itemId ||
             inv.equippedCapeId === s.itemId ||
             inv.equippedUtilityId === s.itemId);
-        return `<button class="inv-slot" data-slot="${idx}" title="${def ? `${def.name} (${def.category})` : "Empty"}" style="${equipped ? "border-color:#f0c26b;background:#3a2c1c" : ""}">
-          ${idx < 8 ? `<span class="hotbar-key">${idx + 1}</span>` : ""}
+        const isHotbar = idx < 8;
+        return `<button class="inv-slot" draggable="${s ? "true" : "false"}" data-slot="${idx}" title="${def ? `${def.name} — Drag to move/merge • Click to Eat/Equip • Shift+Click to Split` : isHotbar ? `Hotbar ${idx + 1} (Drop item here)` : "Empty Slot (Drop item here)"}" style="opacity:${dimmed ? 0.35 : 1};border-color:${equipped ? "#f0c26b" : isHotbar ? "#7d6440" : "#4a4035"};background:${equipped ? "rgba(62,46,24,0.94)" : isHotbar ? "rgba(32,26,20,0.92)" : "rgba(22,18,15,0.88)"}">
+          ${isHotbar ? `<span class="hotbar-key">${idx + 1}</span>` : ""}
           ${def ? `${this.renderItemIconHtml(def, 30)}<span class="hotbar-qty">${s!.qty > 1 ? s!.qty : ""}</span>` : ""}
         </button>`;
       })
       .join("");
 
-    const recipesHtml = RECIPES.filter((r) => inv.discoveredRecipes.has(r.id))
+    const filterBtns = (["all", "gear", "food", "mat"] as const)
+      .map((f) => {
+        const label = f === "all" ? "All" : f === "gear" ? "Gear" : f === "food" ? "Food" : "Mat";
+        return `<button class="btn ${this.invFilter === f ? "btn-primary" : ""}" data-inv-filter="${f}" style="padding:3px 9px;font-size:11px">${label}</button>`;
+      })
+      .join("");
+
+    const stFilter = this.activeStationContext?.id ?? null;
+    const allRecipes = RECIPES.filter((r) => {
+      if (stFilter) {
+        return r.station === stFilter || (stFilter === "workbench" && r.station === "hand");
+      }
+      return inv.discoveredRecipes.has(r.id) || stations.has(r.station);
+    });
+    const recipesHtml = allRecipes
       .map((r) => {
         const outDef = ITEMS[r.outputItem];
-        const hasStation = r.station === "hand" || stations.has(r.station);
-        const canAfford = Object.entries(r.inputs).every(
-          ([k, n]) => inv.countItem(k) >= n
-        );
-        const reqStr = Object.entries(r.inputs)
-          .map(([k, n]) => `${ITEMS[k]?.name || k} ${inv.countItem(k)}/${n}`)
-          .join(", ");
-        return `<div class="recipe-row">
-          <div>
-            <div style="font-weight:700">${outDef?.icon || ""} ${outDef?.name || r.outputItem} ×${r.outputQty} <span style="font-size:12px;color:var(--text-muted)">(${r.station})</span></div>
-            <div style="font-size:12px;color:${canAfford ? "#a4d48e" : "#e3948a"}">${reqStr}</div>
+        const hasStation = r.station === "hand" || stations.has(r.station) || (stFilter !== null && r.station === stFilter);
+        const canAfford = Object.entries(r.inputs).every(([k, n]) => inv.countItem(k) >= n);
+        const costPills = Object.entries(r.inputs)
+          .map(([k, n]) => {
+            const have = inv.countItem(k);
+            const matDef = ITEMS[k];
+            const ok = have >= n;
+            return `<span style="display:inline-flex;align-items:center;gap:2px;font-size:11px;color:${ok ? "#9ae89e" : "#f07c70"}">${this.renderItemIconHtml(matDef || null, 14)}${have}/${n}</span>`;
+          })
+          .join(" ");
+        return `<div class="recipe-row" style="padding:6px 8px;gap:8px;border:1px solid rgba(138,104,64,0.45);background:rgba(24,19,14,0.88);border-radius:4px">
+          <div style="display:flex;align-items:center;gap:8px;min-width:0;flex:1">
+            ${this.renderItemIconHtml(outDef || null, 28)}
+            <div style="min-width:0">
+              <div style="font-weight:700;font-size:12px;color:#f5ebd6">${this.escapeHtml(outDef?.name || r.outputItem)} ×${r.outputQty} <span style="font-size:10px;color:#b8aa90">(${r.station})</span></div>
+              <div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:2px">${costPills}</div>
+            </div>
           </div>
-          <button class="btn" data-craft="${r.id}" ${hasStation && canAfford ? "" : "disabled"}>Craft</button>
+          <button class="btn ${hasStation && canAfford ? "btn-primary" : ""}" data-craft="${r.id}" style="padding:4px 10px;font-size:12px" ${hasStation && canAfford ? "" : "disabled"}>Craft</button>
         </div>`;
       })
       .join("");
 
     const skillsHtml = Object.entries(player.stats.skills)
-      .slice(0, 12)
-      .map(([k, v]) => `<div style="display:flex;justify-content:space-between;font-size:13px"><span>${k}</span><span>Lv ${v.level}</span></div>`)
+      .map(([k, v]) => {
+        const pct = Math.min(100, Math.round(v.level));
+        return `<div style="margin-bottom:5px;font-size:12px">
+          <div style="display:flex;justify-content:space-between"><span>${k}</span><strong style="color:#f0c26b">Lv ${v.level}</strong></div>
+          <div style="height:5px;background:rgba(255,255,255,0.1);border-radius:3px;overflow:hidden"><div style="height:100%;width:${pct}%;background:#e6b85c"></div></div>
+        </div>`;
+      })
       .join("");
 
+    const stationBanner = this.activeStationContext
+      ? `${this.activeStationContext.name} Crafting`
+      : `Crafting (${[...stations].join(", ")})`;
+
     this.modalEl.innerHTML = `
-      <div class="panel" style="width:min(920px, 94vw)">
-        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">
-          <h2>Viking Inventory &amp; Crafting</h2>
-          <div style="display:flex;gap:8px;align-items:center">
-            <button id="btn-pvp-toggle" class="btn ${player.status.pvpEnabled ? "btn-danger" : ""}">
+      <div class="panel" style="width:min(1100px, 96vw);max-height:88vh;display:flex;flex-direction:column;border:2px solid rgba(188,142,80,0.92);padding:14px">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;gap:8px;flex-wrap:wrap">
+          <h2 style="margin:0;color:#f5d68a">${this.activeStationContext ? `${this.escapeHtml(this.activeStationContext.name)} — ` : ""}Viking Inventory &amp; Crafting</h2>
+          <div style="display:flex;gap:6px;align-items:center">
+            <button id="btn-pvp-toggle" class="btn ${player.status.pvpEnabled ? "btn-danger" : ""}" style="font-size:12px;padding:4px 10px">
               ⚔️ PvP: ${player.status.pvpEnabled ? "ON" : "OFF"}
             </button>
-            <button id="btn-close-modal" class="btn">Close [Tab]</button>
+            <button id="btn-inv-save" class="btn" style="font-size:12px;padding:4px 10px">Save World</button>
+            <button id="btn-close-modal" class="btn" style="font-size:12px;padding:4px 10px">Close [Tab]</button>
           </div>
         </div>
-        <div class="grid-2">
-          <div>
-            <div style="margin-bottom:6px;font-size:13px;color:var(--text-muted)">
-              Carry Weight: <strong style="color:${weight > maxWeight ? "#ff6868" : "#fff"}">${weight} / ${maxWeight}</strong> • Armor: <strong>${Math.round(player.stats.getStat("armor"))}</strong> • Click item to Eat / Equip
+        <div style="display:grid;grid-template-columns:168px 1fr 330px;gap:12px;min-height:0;flex:1;overflow:auto">
+          <!-- Left: Equipment Paperdoll & Stats -->
+          <div style="background:rgba(12,10,8,0.65);border:1px solid #594b34;border-radius:6px;padding:10px;display:flex;flex-direction:column;gap:8px">
+            <div style="font-size:12px;font-weight:700;color:#f0c26b;text-align:center">${this.escapeHtml(player.name)}</div>
+            <div style="display:grid;grid-template-columns:repeat(2,62px);gap:6px;justify-content:center">${equipHtml}</div>
+            <div style="margin-top:auto;font-size:11px;color:#d6c9b4;border-top:1px solid rgba(255,255,255,0.1);padding-top:8px;display:flex;flex-direction:column;gap:3px">
+              <div>Armor: <strong style="color:#fff">${Math.round(player.stats.getStat("armor"))}</strong></div>
+              <div>HP: <strong style="color:#ff8a80">${Math.ceil(player.hp)}/${Math.round(player.stats.getStat("maxHp"))}</strong></div>
+              <div>Stamina: <strong style="color:#ffd875">${Math.round(player.stamina)}/${Math.round(player.stats.getStat("maxStamina"))}</strong></div>
+              <div>Comfort: <strong style="color:#9ee89e">${player.status.comfortLevel}</strong></div>
             </div>
-            <div class="inv-grid">${bagHtml}</div>
-            <h3 style="margin-top:14px">Skills (0–100)</h3>
-            <div style="display:grid;grid-template-columns:repeat(2,1fr);gap:4px 16px">${skillsHtml}</div>
           </div>
-          <div>
-            <h3>Crafting (${[...stations].join(", ")})</h3>
-            <div class="recipe-list">${recipesHtml}</div>
+
+          <!-- Center: 32-Slot Drag-and-Drop Bag Grid -->
+          <div style="display:flex;flex-direction:column;gap:8px">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap">
+              <div style="display:flex;gap:4px">${filterBtns}</div>
+              <button id="btn-sort-bag" class="btn" style="padding:3px 10px;font-size:11px">Sort Bag</button>
+            </div>
+            <div class="inv-grid" style="grid-template-columns:repeat(8, minmax(46px, 54px));gap:5px">${bagHtml}</div>
+            <div style="margin-top:4px">
+              <div style="display:flex;justify-content:space-between;font-size:11px;color:#c2b59f;margin-bottom:2px">
+                <span>Carry Weight (Drag slots to swap/merge • Click to Eat/Equip • Shift+Click to Split)</span>
+                <strong style="color:${weight > maxWeight ? "#ff6868" : "#fff"}">${weight} / ${maxWeight}</strong>
+              </div>
+              <div style="height:6px;background:rgba(0,0,0,0.5);border:1px solid #4d4741;border-radius:3px;overflow:hidden">
+                <div style="height:100%;width:${weightPct}%;background:${weight > maxWeight ? "#e04444" : "#d9a926"}"></div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Right: Station Crafting & Skills -->
+          <div style="background:rgba(12,10,8,0.65);border:1px solid #594b34;border-radius:6px;padding:10px;display:flex;flex-direction:column;min-height:0">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;margin-bottom:6px">
+              <strong style="font-size:13px;color:#f0c26b">${this.escapeHtml(stationBanner)}</strong>
+              ${this.activeStationContext ? `<button id="btn-show-all-recipes" class="btn" style="padding:2px 6px;font-size:10px">All</button>` : ""}
+            </div>
+            <div style="display:flex;gap:6px;margin-bottom:8px">
+              <button class="btn ${this.invRightTab === "craft" ? "btn-primary" : ""}" data-inv-tab="craft" style="flex:1;padding:4px;font-size:12px">Craft (${allRecipes.length})</button>
+              <button class="btn ${this.invRightTab === "skills" ? "btn-primary" : ""}" data-inv-tab="skills" style="flex:1;padding:4px;font-size:12px">Skills (18)</button>
+            </div>
+            <div class="recipe-list" style="flex:1;overflow:auto;max-height:420px;display:flex;flex-direction:column;gap:5px">
+              ${this.invRightTab === "craft" ? recipesHtml || '<div style="font-size:12px;color:#a89c86;padding:8px">No recipes for this station yet.</div>' : skillsHtml}
+            </div>
           </div>
         </div>
       </div>
@@ -835,13 +938,96 @@ export class HudAndMenus {
       this.cb.onTogglePvP();
       this.renderInventoryModal(player, stations);
     });
-    this.modalEl.querySelectorAll<HTMLButtonElement>("[data-slot]").forEach((btn) => {
+    this.modalEl.querySelector("#btn-inv-save")?.addEventListener("click", async () => {
+      await this.cb.onSaveNow();
+      this.addToast("World saved!");
+    });
+    this.modalEl.querySelector("#btn-sort-bag")?.addEventListener("click", () => {
+      inv.sortBag();
+      this.renderInventoryModal(player, stations);
+    });
+    this.modalEl.querySelector("#btn-show-all-recipes")?.addEventListener("click", () => {
+      this.activeStationContext = null;
+      this.renderInventoryModal(player, stations);
+    });
+    this.modalEl.querySelectorAll<HTMLButtonElement>("[data-inv-filter]").forEach((btn) => {
       btn.addEventListener("click", () => {
-        const idx = Number(btn.dataset.slot);
+        this.invFilter = btn.dataset.invFilter as "all" | "gear" | "food" | "mat";
+        this.renderInventoryModal(player, stations);
+      });
+    });
+    this.modalEl.querySelectorAll<HTMLButtonElement>("[data-inv-tab]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        this.invRightTab = btn.dataset.invTab as "craft" | "skills";
+        this.renderInventoryModal(player, stations);
+      });
+    });
+
+    // Equipment slots: click to unequip, drop from bag to equip!
+    this.modalEl.querySelectorAll<HTMLButtonElement>("[data-equip-slot]").forEach((btn) => {
+      const eqKey = btn.dataset.equipSlot as "head" | "chest" | "cape" | "utility" | "weapon" | "shield";
+      btn.addEventListener("click", () => {
+        inv.unequipSlot(eqKey, player.stats);
+        this.renderInventoryModal(player, stations);
+      });
+      btn.addEventListener("dragover", (e) => {
+        e.preventDefault();
+        btn.style.boxShadow = "0 0 10px #f0c26b";
+      });
+      btn.addEventListener("dragleave", () => {
+        btn.style.boxShadow = "";
+      });
+      btn.addEventListener("drop", (e) => {
+        e.preventDefault();
+        btn.style.boxShadow = "";
+        const raw = e.dataTransfer?.getData("text/plain");
+        const fromIdx = Number(raw);
+        if (Number.isInteger(fromIdx) && inv.slots[fromIdx]) {
+          inv.toggleEquipItem(inv.slots[fromIdx]!.itemId, player.stats);
+          this.renderInventoryModal(player, stations);
+        }
+      });
+    });
+
+    // Bag slots: full HTML5 Drag-and-Drop swap/merge + Click to Eat/Equip + Shift+Click Split!
+    this.modalEl.querySelectorAll<HTMLButtonElement>("[data-slot]").forEach((btn) => {
+      const idx = Number(btn.dataset.slot);
+      btn.addEventListener("dragstart", (e) => {
+        if (!inv.slots[idx]) {
+          e.preventDefault();
+          return;
+        }
+        e.dataTransfer?.setData("text/plain", String(idx));
+        if (e.dataTransfer) e.dataTransfer.effectAllowed = "move";
+      });
+      btn.addEventListener("dragover", (e) => {
+        e.preventDefault();
+        if (e.dataTransfer) e.dataTransfer.dropEffect = "move";
+        btn.style.boxShadow = "0 0 10px #f0c26b";
+      });
+      btn.addEventListener("dragleave", () => {
+        btn.style.boxShadow = "";
+      });
+      btn.addEventListener("drop", (e) => {
+        e.preventDefault();
+        btn.style.boxShadow = "";
+        const raw = e.dataTransfer?.getData("text/plain");
+        const fromIdx = Number(raw);
+        if (Number.isInteger(fromIdx) && fromIdx !== idx) {
+          inv.moveOrMergeSlot(fromIdx, idx);
+          this.renderInventoryModal(player, stations);
+        }
+      });
+      btn.addEventListener("click", (e) => {
+        if (e.shiftKey) {
+          if (inv.splitStack(idx)) this.renderInventoryModal(player, stations);
+          return;
+        }
         this.cb.onClickBagSlot(idx);
         this.renderInventoryModal(player, stations);
       });
     });
+
     this.modalEl.querySelectorAll<HTMLButtonElement>("[data-craft]").forEach((btn) => {
       btn.addEventListener("click", () => {
         this.cb.onCraft(btn.dataset.craft!);

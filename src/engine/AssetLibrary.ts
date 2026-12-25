@@ -234,6 +234,32 @@ export class AnimatedCharacterRig {
       sock.remove(sock.children[0]);
     }
     if (!glbPath) return;
+    if (glbPath === "__torch__") {
+      const torchGrp = new THREE.Group();
+      const handle = new THREE.Mesh(
+        new THREE.CylinderGeometry(0.035, 0.045, 0.72, 6),
+        new THREE.MeshStandardMaterial({ color: 0x5c3c20, roughness: 0.9 })
+      );
+      handle.position.y = 0.28;
+      torchGrp.add(handle);
+      const wrap = new THREE.Mesh(
+        new THREE.CylinderGeometry(0.065, 0.055, 0.16, 6),
+        new THREE.MeshStandardMaterial({ color: 0x2b1d14, roughness: 0.95 })
+      );
+      wrap.position.y = 0.62;
+      torchGrp.add(wrap);
+      const flame = new THREE.Mesh(
+        new THREE.ConeGeometry(0.09, 0.24, 6),
+        new THREE.MeshBasicMaterial({ color: 0xffa436 })
+      );
+      flame.position.y = 0.78;
+      torchGrp.add(flame);
+      const glow = new THREE.PointLight(0xff9638, 9.5, 16);
+      glow.position.y = 0.85;
+      torchGrp.add(glow);
+      sock.add(torchGrp);
+      return;
+    }
     const mesh = await cloneStaticGlb(glbPath);
     if (!mesh || this.disposed) return;
     if (this.equippedPaths.get(socketName) !== glbPath) return;

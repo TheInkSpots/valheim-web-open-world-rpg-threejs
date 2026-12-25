@@ -129,6 +129,7 @@ class ValheimGameApp {
   private inSmokeNow = false;
   private lastBuildPos: { x: number; y: number; z: number } | null = null;
   private firePositionsBuf: Array<{ x: number; z: number }> = [];
+  private camDirTmp = new THREE.Vector3();
   private lastAutosaveSig = "";
 
   constructor() {
@@ -512,6 +513,7 @@ class ValheimGameApp {
       this.cameraRig,
       this.audio
     );
+    this.wireCombatNetworkHooks();
 
     this.gmArena = new GmTestArena(this.R, this.physicsWorld.world, this.gameRenderer.scene, this.building, {
       onGrantItems: (title, items) => {
@@ -743,6 +745,7 @@ class ValheimGameApp {
       this.cameraRig,
       this.audio
     );
+    this.wireCombatNetworkHooks();
 
     const offsetAngle = (this.network.myPeerId - 1) * 1.1;
     const offsetRadius = this.network.myPeerId <= 1 ? 0 : 2.8;
@@ -796,6 +799,31 @@ class ValheimGameApp {
     if (this.network.roomCode) {
       this.hud.addToast(`Co-op Room Code: ${this.network.roomCode}`);
     }
+  }
+
+  private wireCombatNetworkHooks(): void {
+    this.combat.isAuthorityFn = () => this.network.isWorldAuthority();
+    this.combat.onNetworkEnemyDamage = (netId, p) => {
+      this.network.requestEnemyDamage(netId, {
+        amt: gdFloat(Math.round(p.amount * 20) / 20),
+        type: gdInt(p.damageType),
+        stg: gdFloat(Math.round(p.stagger * 20) / 20),
+        kb: gdFloat(Math.round(p.knockback * 20) / 20),
+        dx: gdFloat(Math.round(p.dirX * 100) / 100),
+        dy: gdFloat(0),
+        dz: gdFloat(Math.round(p.dirZ * 100) / 100),
+        pl: true,
+        rng: p.isRanged,
+        chop: p.isChop,
+        pick: p.isPickaxe,
+        tier: gdInt(p.toolTier),
+        crit: p.isCrit,
+        src: p.sourceName,
+      });
+    };
+    this.combat.onNetworkEnemyParry = (netId, duration) => {
+      this.network.requestEnemyParry(netId, duration);
+    };
   }
 
   private wireNetworkCallbacks(): void {
@@ -999,7 +1027,10 @@ class ValheimGameApp {
           rp.lastEquipSig = eqSig;
           const [wId, sId, hId] = st.eq;
           const wDef = wId ? ITEMS[wId] : null;
-          if (wDef?.weapon?.isBow) {
+          if (wId === "torch") {
+            void rp.rig.equipSocket("rightHand", "__torch__");
+            void rp.rig.equipSocket("leftHand", getGearGlbPath(sId) || "");
+          } else if (wDef?.weapon?.isBow) {
             void rp.rig.equipSocket("rightHand", "");
             void rp.rig.equipSocket("leftHand", getGearGlbPath(wId) || "");
           } else {
@@ -1032,14 +1063,62 @@ class ValheimGameApp {
         if (!this.started || this.network.isWorldAuthority()) return;
         this.creatures.applyNetworkSnapshot(enemies, isFullSync);
       },
-      onEnemyDamageRequested: (_senderId, netId, dmg) => {
+      onEnemyDamageRequested: (senderId, netId, dmg) => {
         if (!this.started || !this.network.isWorldAuthority()) return;
+        const amt = Math.min(400, Math.max(1, Number(dmg.amt || 10)));
+        const kb = Math.min(12, Math.max(0, Number(dmg.kb || 3)));
+        const dx = Number(dmg.dx || 0);
+        const dz = Number(dmg.dz || 0);
+        const stg = Number(dmg.stg || 0);
+
         const c = this.creatures.creatures.get(netId);
         if (c) {
-          const amt = Math.min(400, Math.max(1, Number(dmg.amt || 10)));
           c.hp -= amt;
-          if (c.hp <= 0) this.creatures.removeCreature(netId);
+          c.pos.x += dx * kb * 0.14;
+          c.pos.z += dz * kb * 0.14;
+          this.combat.spawnDamageNumber(c.pos.x, c.pos.y + 1.7, c.pos.z, `${Math.round(amt)}`, "#ffd93b");
+          if (c.hp <= 0) {
+            for (const drop of c.def.drops) {
+              if (Math.random() <= drop.chance) {
+                const qty = drop.min + Math.floor(Math.random() * (drop.max - drop.min + 1));
+                this.network.grantLootToPeer(senderId, drop.item, qty);
+              }
+            }
+            this.creatures.removeCreature(netId);
+            const { enemies } = this.buildHostEntitySnapshots();
+            this.network.broadcastEnemySnapshot(enemies, undefined, true);
+          } else {
+            if (stg >= c.maxHp * 0.35) this.creatures.staggerCreature(netId, 1.5);
+            else c.rig.playOneShot("Hit_Front");
+            const { enemies } = this.buildHostEntitySnapshots();
+            this.network.broadcastEnemySnapshot(enemies, undefined, false);
+          }
+          return;
         }
+
+        if (this.bossSystem.activeBoss && this.bossSystem.activeBoss.netId === netId) {
+          const b = this.bossSystem.activeBoss;
+          const res = this.bossSystem.damageBoss(amt);
+          this.combat.spawnDamageNumber(b.pos.x, b.pos.y + 2.4, b.pos.z, `${Math.round(amt)}`, "#ffcf66");
+          if (res.killed && res.def) {
+            this.network.grantLootToPeer(senderId, res.def.unlockDrop, 1);
+            this.network.grantLootToPeer(senderId, res.def.trophyItem, 1);
+            const { enemies } = this.buildHostEntitySnapshots();
+            this.network.broadcastEnemySnapshot(enemies, undefined, true);
+          } else {
+            b.rig.playOneShot("Hit_Front");
+          }
+        }
+      },
+      onEnemyParryRequested: (_senderId, netId, duration) => {
+        if (!this.started || !this.network.isWorldAuthority()) return;
+        this.creatures.staggerCreature(netId, Math.min(4, Math.max(0.4, duration)));
+      },
+      onLootGrant: (itemId, amount) => {
+        if (!this.started || amount <= 0) return;
+        this.inventory.addItem(itemId, amount);
+        this.audio.playSfx("pickup");
+        this.hud.addToast(`+${amount} ${ITEMS[itemId]?.name || itemId}`);
       },
       onWorldClockSynced: (clockData) => {
         const total = Number(clockData.total_world_seconds);
@@ -1477,21 +1556,29 @@ class ValheimGameApp {
       (1 + (this.stats.skills[SkillId.Running].level / 100) * 0.25);
     const moveSpeed = moveSpeedBase * speedMult;
 
-    // Hammer Build Preview + Left/Right Click Actions
+    // Hammer Build Preview + Left/Right Click Actions (cast ray from actual camera crosshair like Godot!)
     const isHammer = this.isHammerEquipped();
     const fwdXZ = this.cameraRig.getForwardVectorXZ();
-    const rayDir = {
-      x: fwdXZ.x * Math.cos(this.cameraRig.pitch),
-      y: Math.sin(this.cameraRig.pitch),
-      z: fwdXZ.z * Math.cos(this.cameraRig.pitch),
+    this.gameRenderer.camera.getWorldDirection(this.camDirTmp);
+    const camOrigin = {
+      x: this.gameRenderer.camera.position.x,
+      y: this.gameRenderer.camera.position.y,
+      z: this.gameRenderer.camera.position.z,
+    };
+    const camDir = {
+      x: this.camDirTmp.x,
+      y: this.camDirTmp.y,
+      z: this.camDirTmp.z,
     };
     const preview =
       isHammer && this.hud.activeModal === "none"
         ? this.building.computePlacementPreview(
-            { x: pos.x, y: pos.y + 1.5, z: pos.z },
-            rayDir,
+            camOrigin,
+            camDir,
             (wx, wz) => (this.isGmMap ? 0 : this.streamer.sampler.sampleBiomeAndHeight(wx, wz)[0]),
-            (wx, wz) => (this.isGmMap ? 0 : sampleOceanHeight(wx, wz, this.worldTime, this.stormIntensity))
+            (wx, wz) => (this.isGmMap ? 0 : sampleOceanHeight(wx, wz, this.worldTime, this.stormIntensity)),
+            pos,
+            this.noCost
           )
         : undefined;
     this.building.updateGhostVisual(isHammer && this.hud.activeModal === "none", preview);
@@ -1675,7 +1762,7 @@ class ValheimGameApp {
       Math.hypot(this.charPhysics.velocity.x, this.charPhysics.velocity.z),
       { swimming: this.charPhysics.swimming, sprinting, sneaking }
     );
-    this.building.syncVisuals();
+    this.building.syncVisuals(realDt);
 
     // Footstep SFX
     if (Math.hypot(wishDirX, wishDirZ) > 0.2 && this.charPhysics.grounded) {
@@ -1961,6 +2048,9 @@ class ValheimGameApp {
       if (bx * bx + by * by + bz * bz <= 9.0) {
         const def = BUILD_PIECE_BY_TYPE_ID.get(b.pieceTypeId);
         if (def?.isDoor) return `[E] ${b.doorOpen ? "Close" : "Open"} ${def.name}`;
+        if (def?.isWorkbench || def?.isForge || def?.isCauldron || def?.isStonecutter || def?.isBlackForge || def?.isArtisan || def?.id === "cooking_station") {
+          return `[E] Use ${def.name}`;
+        }
         if (def?.isProcessor) return `[E] Use ${def.name}`;
         if (def?.isBeehive) return "[E] Check Beehive";
         if (def?.isChest) return "[E] Open Chest";
@@ -2066,6 +2156,30 @@ class ValheimGameApp {
             this.audio.playSfx("build", b.pos);
             this.network.broadcastWorldDelta("toggle_door", { uid: b.uid || `b_${b.zdoId}`, open: isOpen });
           }
+          return;
+        }
+        if (def?.isWorkbench || def?.isForge || def?.isCauldron || def?.isStonecutter || def?.isBlackForge || def?.isArtisan || def?.id === "cooking_station") {
+          const stId = def.isWorkbench
+            ? "workbench"
+            : def.isForge
+              ? "forge"
+              : def.isCauldron
+                ? "cauldron"
+                : def.isStonecutter
+                  ? "stonecutter"
+                  : def.isBlackForge
+                    ? "black_forge"
+                    : def.isArtisan
+                      ? "artisan"
+                      : "campfire";
+          const nearby = this.building.getNearbyStations(pos.x, pos.y, pos.z);
+          nearby.add(stId);
+          this.audio.playSfx("ui");
+          this.saga.recordEvent("station_opened", stId);
+          this.hud.setModal("inventory", this.player, nearby, undefined, undefined, undefined, undefined, undefined, undefined, {
+            id: stId,
+            name: def.name,
+          });
           return;
         }
         if (def?.isProcessor || def?.isBeehive) {

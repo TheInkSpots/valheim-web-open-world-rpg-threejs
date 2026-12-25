@@ -239,6 +239,8 @@ export interface PlacedBuildingZdo {
   fireLit?: boolean;
   fireSmothered?: boolean;
   doorOpen?: boolean;
+  doorAnimT?: number;
+  doorLeaves?: THREE.Object3D[];
   // Zero-tick timestamp catch-up queue for processors & beehives (matches Godot)
   procQueued?: number;
   procOutput?: number;
@@ -269,7 +271,11 @@ export class BuildingSystem {
   public selectedPiece: BuildPieceDef = BUILD_PIECES[0]; // Workbench
   public rotStep = 0; // 0..15 (22.5 deg steps)
   public ghostHandle = createBuildGhostMaterial();
+  public ghostRoot = new THREE.Group();
   public ghostMesh: THREE.Mesh;
+  private ghostGlbCache = new Map<string, THREE.Object3D>();
+  private ghostActivePieceId = "";
+  private colliderHandleToZdo = new Map<number, number>();
   private smokeAccum = 0;
   private smotherCheckAccum = 0;
 
@@ -285,8 +291,9 @@ export class BuildingSystem {
       new THREE.BoxGeometry(1, 1, 1),
       this.ghostHandle.material
     );
-    this.ghostMesh.visible = false;
-    this.scene.add(this.ghostMesh);
+    this.ghostRoot.add(this.ghostMesh);
+    this.ghostRoot.visible = false;
+    this.scene.add(this.ghostRoot);
   }
 
   public rotatePiece(delta: number): void {
@@ -300,10 +307,11 @@ export class BuildingSystem {
       if (!def) continue;
       const dist = Math.hypot(b.pos.x - x, b.pos.y - y, b.pos.z - z);
       if (def.isWorkbench && dist <= 20) out.add("workbench");
-      if (def.isForge && dist <= 12) out.add("forge");
-      if (def.isCauldron && dist <= 12) out.add("cauldron");
-      if (def.isArtisan && dist <= 14) out.add("artisan");
-      if (def.isBlackForge && dist <= 14) {
+      if (def.isForge && dist <= 20) out.add("forge");
+      if (def.isCauldron && dist <= 14) out.add("cauldron");
+      if (def.isStonecutter && dist <= 20) out.add("stonecutter");
+      if (def.isArtisan && dist <= 20) out.add("artisan");
+      if (def.isBlackForge && dist <= 20) {
         out.add("black_forge");
         out.add("galdr");
       }
@@ -326,10 +334,12 @@ export class BuildingSystem {
   }
 
   public computePlacementPreview(
-    origin: { x: number; y: number; z: number },
-    dir: { x: number; y: number; z: number },
+    cameraOrigin: { x: number; y: number; z: number },
+    cameraDir: { x: number; y: number; z: number },
     sampleGroundY: (wx: number, wz: number) => number,
-    oceanYAt: (wx: number, wz: number) => number
+    oceanYAt: (wx: number, wz: number) => number,
+    playerPos?: { x: number; y: number; z: number },
+    noCost = false
   ): {
     pos: { x: number; y: number; z: number };
     rotRad: number;
@@ -338,65 +348,84 @@ export class BuildingSystem {
   } {
     const def = this.selectedPiece;
     const rotRad = (this.rotStep * Math.PI) / 8;
+    const pRef = playerPos ?? cameraOrigin;
+
+    // Normalize ray direction and cast from camera crosshair (matches Godot build_system.gd)
+    const dLen = Math.max(1e-4, Math.hypot(cameraDir.x, cameraDir.y, cameraDir.z));
+    const dx = cameraDir.x / dLen;
+    const dy = cameraDir.y / dLen;
+    const dz = cameraDir.z / dLen;
 
     const hit = this.world.castRay(
-      new this.R.Ray(origin, dir),
-      10.0,
+      new this.R.Ray(cameraOrigin, { x: dx, y: dy, z: dz }),
+      14.5,
       true,
-      undefined,
+      this.R.QueryFilterFlags.EXCLUDE_SENSORS,
       packCollisionGroups(0xffff, GROUP_TERRAIN | GROUP_BUILDING)
     );
 
-    let px = origin.x + dir.x * 4.5;
-    let pz = origin.z + dir.z * 4.5;
+    const flatLen = Math.max(1e-4, Math.hypot(dx, dz));
+    let px = pRef.x + (dx / flatLen) * 4.2;
+    let pz = pRef.z + (dz / flatLen) * 4.2;
     let py = sampleGroundY(px, pz) + def.size[1] * 0.5;
+    let hitBuilding: PlacedBuildingZdo | null = null;
 
     if (hit) {
-      px = origin.x + dir.x * hit.timeOfImpact;
-      py = origin.y + dir.y * hit.timeOfImpact + def.size[1] * 0.5;
-      pz = origin.z + dir.z * hit.timeOfImpact;
+      const hx = cameraOrigin.x + dx * hit.timeOfImpact;
+      const hy = cameraOrigin.y + dy * hit.timeOfImpact;
+      const hz = cameraOrigin.z + dz * hit.timeOfImpact;
+      const hitZdo = this.colliderHandleToZdo.get(hit.collider.handle);
+      if (hitZdo !== undefined) {
+        hitBuilding = this.buildings.get(hitZdo) ?? null;
+      }
 
-      // Contextual edge/corner snap to nearest building piece within 2.4m
-      let bestDist = 2.4;
-      let snapPos: { x: number; y: number; z: number } | null = null;
-      for (const b of this.buildings.values()) {
-        const bDef = BUILD_PIECE_BY_TYPE_ID.get(b.pieceTypeId);
-        if (!bDef) continue;
-        const d = Math.hypot(b.pos.x - px, b.pos.y - py, b.pos.z - pz);
-        if (d < bestDist) {
-          bestDist = d;
-          const dx = px - b.pos.x;
-          const dz = pz - b.pos.z;
-          const dy = py - b.pos.y;
-          const snapStepX = (bDef.size[0] + def.size[0]) * 0.5;
-          const snapStepZ = (bDef.size[2] + def.size[2]) * 0.5;
-          const snapStepY = (bDef.size[1] + def.size[1]) * 0.5;
-
-          if (Math.abs(dy) > bDef.size[1] * 0.48) {
-            snapPos = {
-              x: b.pos.x,
-              y: b.pos.y + Math.sign(dy) * snapStepY,
-              z: b.pos.z,
-            };
-          } else if (Math.abs(dx) >= Math.abs(dz)) {
-            snapPos = {
-              x: b.pos.x + Math.sign(dx || 1) * snapStepX,
-              y: b.pos.y + (def.size[1] - bDef.size[1]) * 0.5,
-              z: b.pos.z,
-            };
+      if (hitBuilding) {
+        // Snap cleanly onto the aimed building piece (matches Godot _snap_to_piece)
+        const bDef = BUILD_PIECE_BY_TYPE_ID.get(hitBuilding.pieceTypeId);
+        if (bDef) {
+          const bBottomY = hitBuilding.pos.y - bDef.size[1] * 0.5;
+          const relY = hy - bBottomY;
+          if (relY > bDef.size[1] * 0.65) {
+            px = hitBuilding.pos.x;
+            pz = hitBuilding.pos.z;
+            py = bBottomY + bDef.size[1] + def.size[1] * 0.5;
           } else {
-            snapPos = {
-              x: b.pos.x,
-              y: b.pos.y + (def.size[1] - bDef.size[1]) * 0.5,
-              z: b.pos.z + Math.sign(dz || 1) * snapStepZ,
-            };
+            // Rotate local hit vector into building's own orientation so angled walls snap accurately!
+            const bRot = (hitBuilding.rotStep * Math.PI) / 8;
+            const cosR = Math.cos(-bRot);
+            const sinR = Math.sin(-bRot);
+            const rx = hx - hitBuilding.pos.x;
+            const rz = hz - hitBuilding.pos.z;
+            const localX = rx * cosR - rz * sinR;
+            const localZ = rx * sinR + rz * cosR;
+            let offLocalX = 0;
+            let offLocalZ = 0;
+            if (Math.abs(localX) >= Math.abs(localZ)) {
+              offLocalX = Math.sign(localX || 1) * (bDef.size[0] * 0.5 + def.size[0] * 0.5);
+            } else {
+              offLocalZ = Math.sign(localZ || 1) * (bDef.size[2] * 0.5 + def.size[2] * 0.5);
+            }
+            const cosF = Math.cos(bRot);
+            const sinF = Math.sin(bRot);
+            px = hitBuilding.pos.x + (offLocalX * cosF - offLocalZ * sinF);
+            pz = hitBuilding.pos.z + (offLocalX * sinF + offLocalZ * cosF);
+            py = bBottomY + def.size[1] * 0.5;
           }
         }
-      }
-      if (snapPos) {
-        px = snapPos.x;
-        py = snapPos.y;
-        pz = snapPos.z;
+      } else {
+        // Terrain hit: clamp max distance from player to 10m and sit bottom-flush on terrain
+        const toHitX = hx - pRef.x;
+        const toHitZ = hz - pRef.z;
+        const hDist = Math.hypot(toHitX, toHitZ);
+        if (hDist > 10.0) {
+          px = pRef.x + (toHitX / hDist) * 10.0;
+          pz = pRef.z + (toHitZ / hDist) * 10.0;
+          py = sampleGroundY(px, pz) + def.size[1] * 0.5;
+        } else {
+          px = hx;
+          pz = hz;
+          py = hy + def.size[1] * 0.5;
+        }
       }
     }
 
@@ -404,8 +433,8 @@ export class BuildingSystem {
       const wy = oceanYAt(px, pz);
       const groundH = sampleGroundY(px, pz);
       py = Math.max(wy + 0.35, groundH + 0.5);
-      const stations = this.getNearbyStations(origin.x, origin.y, origin.z);
-      const valid = wy > groundH + 0.4 && (!def.requiresStation || stations.has("workbench"));
+      const stations = this.getNearbyStations(pRef.x, pRef.y, pRef.z);
+      const valid = wy > groundH + 0.4 && (noCost || !def.requiresStation || stations.has("workbench"));
       return {
         pos: { x: px, y: py, z: pz },
         rotRad,
@@ -414,14 +443,25 @@ export class BuildingSystem {
       };
     }
 
-    const stations = this.getNearbyStations(px, py, pz);
-    if (def.requiresStation === "workbench" && !stations.has("workbench")) {
-      return {
-        pos: { x: px, y: py, z: pz },
-        rotRad,
-        valid: false,
-        reason: "Requires Workbench within 20m",
+    if (!noCost && def.requiresStation) {
+      const stations = this.getNearbyStations(px, py, pz);
+      const reqMap: Record<string, StationType> = {
+        workbench: "workbench",
+        forge: "forge",
+        stonecutter: "stonecutter",
+        artisan_table: "artisan",
+        black_forge: "black_forge",
       };
+      const reqSt = reqMap[def.requiresStation];
+      if (reqSt && !stations.has(reqSt)) {
+        const label = def.requiresStation.replace(/_/g, " ");
+        return {
+          pos: { x: px, y: py, z: pz },
+          rotRad,
+          valid: false,
+          reason: `Requires ${label} within 20m`,
+        };
+      }
     }
 
     return { pos: { x: px, y: py, z: pz }, rotRad, valid: true };
@@ -431,13 +471,44 @@ export class BuildingSystem {
     active: boolean,
     preview?: { pos: { x: number; y: number; z: number }; rotRad: number; valid: boolean }
   ): void {
-    this.ghostMesh.visible = active && Boolean(preview);
+    this.ghostRoot.visible = active && Boolean(preview);
     if (!active || !preview) return;
     const def = this.selectedPiece;
-    this.ghostMesh.position.set(preview.pos.x, preview.pos.y, preview.pos.z);
-    this.ghostMesh.rotation.set(0, preview.rotRad, 0);
-    this.ghostMesh.scale.set(def.size[0], def.size[1], def.size[2]);
-    this.ghostHandle.setStabilityColor(0x3a9cff, preview.valid);
+    this.ghostRoot.position.set(preview.pos.x, preview.pos.y, preview.pos.z);
+    this.ghostRoot.rotation.set(0, preview.rotRad, 0);
+    this.ghostHandle.setStabilityColor(0x47e08f, preview.valid);
+
+    if (this.ghostActivePieceId !== def.id) {
+      this.ghostActivePieceId = def.id;
+      for (const ch of this.ghostGlbCache.values()) ch.visible = false;
+      const cached = this.ghostGlbCache.get(def.id);
+      if (cached) {
+        cached.visible = true;
+        this.ghostMesh.visible = false;
+      } else {
+        this.ghostMesh.visible = true;
+        this.ghostMesh.scale.set(def.size[0], def.size[1], def.size[2]);
+        if (def.glbPath) {
+          const pieceIdSnap = def.id;
+          void cloneStaticGlb(def.glbPath).then((glb) => {
+            if (!glb) return;
+            glb.position.y = -def.size[1] * 0.5;
+            glb.traverse((o) => {
+              if ((o as THREE.Mesh).isMesh) {
+                const m = o as THREE.Mesh;
+                m.castShadow = false;
+                m.receiveShadow = false;
+                m.material = this.ghostHandle.material;
+              }
+            });
+            glb.visible = this.ghostActivePieceId === pieceIdSnap;
+            this.ghostRoot.add(glb);
+            this.ghostGlbCache.set(pieceIdSnap, glb);
+            if (glb.visible) this.ghostMesh.visible = false;
+          });
+        }
+      }
+    }
   }
 
   public placePiece(
@@ -536,6 +607,7 @@ export class BuildingSystem {
         )
       );
     const collider = this.world.createCollider(colDesc);
+    this.colliderHandleToZdo.set(collider.handle, zdoId);
 
     const node: BuildNode = {
       zdoId,
@@ -577,11 +649,28 @@ export class BuildingSystem {
 
     if (def.glbPath) {
       void cloneStaticGlb(def.glbPath).then((glb) => {
-        if (!glb || !this.buildings.has(zdoId)) return;
+        const rec = this.buildings.get(zdoId);
+        if (!glb || !rec) return;
         // Godot GLBs have origin at bottom center (0, 0, 0); align to cuboid center
         glb.position.y = -def.size[1] * 0.5;
         rootGroup.add(glb);
         fallbackMesh.visible = false;
+        if (def.isDoor) {
+          const leaves: THREE.Object3D[] = [];
+          glb.traverse((o) => {
+            if (o.name && o.name.startsWith("DoorLeaf")) {
+              leaves.push(o);
+            }
+          });
+          rec.doorLeaves = leaves;
+          const openAngle = (95 * Math.PI) / 180;
+          const t = rec.doorOpen ? 1 : 0;
+          rec.doorAnimT = t;
+          for (const leaf of leaves) {
+            const sign = leaf.name.endsWith("_R") ? -1 : 1;
+            leaf.rotation.y = sign * openAngle * t;
+          }
+        }
       });
     }
 
@@ -618,6 +707,8 @@ export class BuildingSystem {
       fireLit: Boolean(def.isFire),
       fireSmothered: false,
       doorOpen: false,
+      doorAnimT: 0,
+      doorLeaves: [],
       procQueued: 0,
       procOutput: 0,
       procLastTime: 0,
@@ -636,10 +727,13 @@ export class BuildingSystem {
     const def = BUILD_PIECE_BY_TYPE_ID.get(b.pieceTypeId);
     if (!def?.isDoor) return null;
     b.doorOpen = forcedOpen !== undefined ? forcedOpen : !b.doorOpen;
-    const baseRot = (b.rotStep * Math.PI) / 8;
-    b.mesh.rotation.set(0, baseRot + (b.doorOpen ? Math.PI * 0.48 : 0), 0);
-    // Open doors disable solid collider so players & bots pass cleanly through (matches Godot V12)
+    // Disable solid door leaf collision cleanly so player & bots walk straight through (matches Godot V12)
     b.collider.setSensor(b.doorOpen);
+    b.collider.setEnabled(!b.doorOpen);
+    // Fallback box visual swings on side hinge only if GLB DoorLeaf nodes aren't loaded yet
+    if (!b.doorLeaves || b.doorLeaves.length === 0) {
+      b.fallbackMesh.visible = !b.doorOpen;
+    }
     return b.doorOpen;
   }
 
@@ -707,6 +801,7 @@ export class BuildingSystem {
     if (!b) return null;
     const def = BUILD_PIECE_BY_TYPE_ID.get(b.pieceTypeId) || null;
 
+    this.colliderHandleToZdo.delete(b.collider.handle);
     this.world.removeCollider(b.collider, false);
     this.scene.remove(b.mesh);
     b.fallbackMesh.geometry.dispose();
@@ -822,13 +917,8 @@ export class BuildingSystem {
     windDirX: number,
     windDirZ: number
   ): void {
-    // 1. Staggered cascading collapse
-    const collapsed = this.graph.stepCollapseTimers(fixedDt);
-    for (const zdoId of collapsed) {
-      this.removePiece(zdoId);
-    }
-
-    // 2. Step ships buoyancy
+    // Free architecture (matches Godot build_system.gd: no structural collapse decay)
+    // 1. Step ships buoyancy
     for (const ship of this.ships.values()) {
       ship.controller.step(worldTime, stormIntensity, windDirX, windDirZ);
     }
@@ -860,12 +950,29 @@ export class BuildingSystem {
     }
   }
 
-  public syncVisuals(): void {
+  public syncVisuals(dt = 0.016): void {
     for (const ship of this.ships.values()) {
       const t = ship.body.translation();
       const r = ship.body.rotation();
       ship.mesh.position.set(t.x, t.y, t.z);
       ship.mesh.quaternion.set(r.x, r.y, r.z, r.w);
+    }
+    // Smooth 0.22s hinge swing on GLB DoorLeaf / DoorLeaf_L / DoorLeaf_R nodes (matches Godot build_piece.gd)
+    const openRad = (95 * Math.PI) / 180;
+    const step = dt / 0.22;
+    for (const b of this.buildings.values()) {
+      if (!b.doorLeaves || b.doorLeaves.length === 0) continue;
+      const target = b.doorOpen ? 1 : 0;
+      const cur = b.doorAnimT ?? 0;
+      if (Math.abs(target - cur) < 0.001) continue;
+      const next = target > cur ? Math.min(1, cur + step) : Math.max(0, cur - step);
+      b.doorAnimT = next;
+      // Ease-out quad
+      const eased = 1 - (1 - next) * (1 - next);
+      for (const leaf of b.doorLeaves) {
+        const sign = leaf.name.endsWith("_R") ? -1 : 1;
+        leaf.rotation.y = sign * openRad * eased;
+      }
     }
   }
 }

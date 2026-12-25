@@ -49,6 +49,7 @@ export class InventoryAndCrafting {
     this.addItem("rag_tunic", 1);
     this.addItem("wood", 16);
     this.addItem("stone", 6);
+    this.addItem("torch", 1);
     this.equippedChestId = "rag_tunic";
     this.equippedShieldId = "wood_shield";
     if (stats) this.syncEquipmentModifiers(stats);
@@ -75,6 +76,99 @@ export class InventoryAndCrafting {
     } else {
       this.equippedWeaponId = null;
     }
+    this.onChanged?.();
+  }
+
+  public moveOrMergeSlot(fromIdx: number, toIdx: number): boolean {
+    if (
+      fromIdx === toIdx ||
+      fromIdx < 0 ||
+      fromIdx >= this.slots.length ||
+      toIdx < 0 ||
+      toIdx >= this.slots.length
+    ) {
+      return false;
+    }
+    const src = this.slots[fromIdx];
+    if (!src) return false;
+    const dst = this.slots[toIdx];
+    const def = ITEMS[src.itemId];
+    if (dst && dst.itemId === src.itemId && def && dst.qty < def.maxStack) {
+      const move = Math.min(def.maxStack - dst.qty, src.qty);
+      dst.qty += move;
+      src.qty -= move;
+      if (src.qty <= 0) this.slots[fromIdx] = null;
+    } else {
+      this.slots[toIdx] = src;
+      this.slots[fromIdx] = dst;
+    }
+    if (fromIdx === this.selectedHotbar || toIdx === this.selectedHotbar) {
+      this.selectHotbar(this.selectedHotbar);
+    } else {
+      this.onChanged?.();
+    }
+    return true;
+  }
+
+  public splitStack(slotIdx: number): boolean {
+    const src = this.slots[slotIdx];
+    if (!src || src.qty < 2) return false;
+    const emptyIdx = this.slots.findIndex((s) => s === null);
+    if (emptyIdx === -1) return false;
+    const half = Math.floor(src.qty / 2);
+    src.qty -= half;
+    this.slots[emptyIdx] = { itemId: src.itemId, qty: half };
+    this.onChanged?.();
+    return true;
+  }
+
+  public sortBag(): void {
+    // Merge & sort backpack slots 8..31 while preserving player's 1-8 hotbar (matches Godot)
+    const bagItems = this.slots.slice(8).filter((s): s is InventorySlot => Boolean(s && s.qty > 0));
+    const merged: InventorySlot[] = [];
+    for (const s of bagItems) {
+      const def = ITEMS[s.itemId];
+      const maxStack = def?.maxStack ?? 50;
+      let rem = s.qty;
+      for (const m of merged) {
+        if (m.itemId === s.itemId && m.qty < maxStack) {
+          const add = Math.min(maxStack - m.qty, rem);
+          m.qty += add;
+          rem -= add;
+          if (rem <= 0) break;
+        }
+      }
+      while (rem > 0) {
+        const take = Math.min(maxStack, rem);
+        merged.push({ itemId: s.itemId, qty: take });
+        rem -= take;
+      }
+    }
+    merged.sort((a, b) => {
+      const da = ITEMS[a.itemId];
+      const db = ITEMS[b.itemId];
+      const ca = da?.category || "";
+      const cb = db?.category || "";
+      if (ca !== cb) return ca.localeCompare(cb);
+      return (da?.name || a.itemId).localeCompare(db?.name || b.itemId);
+    });
+    for (let i = 8; i < this.slots.length; i++) {
+      this.slots[i] = merged[i - 8] ?? null;
+    }
+    this.onChanged?.();
+  }
+
+  public unequipSlot(
+    slot: "head" | "chest" | "cape" | "utility" | "weapon" | "shield",
+    stats: StatsAndSkills
+  ): void {
+    if (slot === "head") this.equippedHeadId = null;
+    else if (slot === "chest") this.equippedChestId = null;
+    else if (slot === "cape") this.equippedCapeId = null;
+    else if (slot === "utility") this.equippedUtilityId = null;
+    else if (slot === "weapon") this.equippedWeaponId = null;
+    else if (slot === "shield") this.equippedShieldId = null;
+    this.syncEquipmentModifiers(stats);
     this.onChanged?.();
   }
 

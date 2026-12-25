@@ -137,7 +137,7 @@ export class CharacterPhysics {
     this.controller.computeColliderMovement(
       this.collider,
       desired,
-      undefined,
+      this.R.QueryFilterFlags.EXCLUDE_SENSORS,
       PLAYER_QUERY_FILTER
     );
 

@@ -85,6 +85,7 @@ export class PlayerController {
   private shieldMesh: THREE.Mesh;
   private capeMesh: THREE.Mesh;
   private bubbleMesh: THREE.Mesh;
+  public torchLight: THREE.PointLight;
   public magicShieldHp = 0;
   private lastEquipSig = "";
 
@@ -196,6 +197,12 @@ export class PlayerController {
     this.bubbleMesh.position.y = 1.05;
     this.bubbleMesh.visible = false;
     this.meshGroup.add(this.bubbleMesh);
+
+    // Warm handheld Torch light illuminating darkness around the Viking when Torch is equipped
+    this.torchLight = new THREE.PointLight(0xff9638, 0, 18);
+    this.torchLight.position.set(0.32, 1.55, -0.45);
+    this.torchLight.visible = false;
+    this.meshGroup.add(this.torchLight);
 
     this.scene.add(this.meshGroup);
   }
@@ -396,8 +403,8 @@ export class PlayerController {
       this.eitr = Math.min(maxEitr, this.eitr + eitrRate * dt);
     }
 
-    // 3. Comfort & Shelter Rested check
-    let nearLitFire = false;
+    // 3. Comfort & Shelter Rested check (holding a lit Torch also warms against Cold/Freezing)
+    let nearLitFire = this.inventory.equippedWeaponId === "torch";
     let comfort = 1;
     let hasRoofCount = 0;
     for (const b of buildingSystem.buildings.values()) {
@@ -546,7 +553,10 @@ export class PlayerController {
     this.lastEquipSig = sig;
 
     const wDef = wId ? ITEMS[wId] : null;
-    if (wDef?.weapon?.isBow) {
+    if (wId === "torch") {
+      void this.glbRig.equipSocket("rightHand", "__torch__");
+      void this.glbRig.equipSocket("leftHand", getGearGlbPath(sId) || "");
+    } else if (wDef?.weapon?.isBow) {
       void this.glbRig.equipSocket("rightHand", "");
       void this.glbRig.equipSocket("leftHand", getGearGlbPath(wId) || "");
     } else {
@@ -566,6 +576,12 @@ export class PlayerController {
     this.meshGroup.rotation.y = this.yawRad;
 
     this.bubbleMesh.visible = this.magicShieldHp > 0;
+    const holdingTorch = this.inventory.equippedWeaponId === "torch";
+    this.torchLight.visible = holdingTorch;
+    if (holdingTorch) {
+      const t = performance.now() * 0.008;
+      this.torchLight.intensity = 12.5 + Math.sin(t) * 1.6 + Math.sin(t * 2.3) * 0.8;
+    }
     this.syncEquipmentVisuals();
 
     if (this.glbRig.loaded) {
