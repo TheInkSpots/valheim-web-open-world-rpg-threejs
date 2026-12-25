@@ -21,10 +21,12 @@ import { FloatingDamageNumber } from "../gameplay/CombatSystem";
 import { ActiveBoss } from "../gameplay/BossSystem";
 import {
   ChatMessage,
+  DEFAULT_ROOM_CODE,
   defaultSignalingUrl,
   normalizeSignalingUrl,
   saveSignalingUrl,
 } from "../net/SignalingClient";
+import { SAGA_PHASE_NAMES, SAGA_TASKS, SagaTaskDef } from "../shared/progressionTasks";
 
 export type ActiveModal =
   | "title"
@@ -34,6 +36,7 @@ export type ActiveModal =
   | "map"
   | "chest"
   | "players"
+  | "saga"
   | "pause";
 
 export interface RemotePlayerHudInfo {
@@ -49,7 +52,7 @@ export interface RemotePlayerHudInfo {
 
 export interface HudCallbacks {
   onStartSolo: (name: string, seed: string, loadExisting: boolean) => Promise<void>;
-  onHostOnline: (name: string, seed: string, wsUrl?: string) => Promise<string>;
+  onHostOnline: (name: string, seed: string, wsUrl?: string, roomCode?: string) => Promise<string>;
   onJoinOnline: (name: string, roomCode: string, wsUrl?: string) => Promise<void>;
   onImportVWeb: (file: File) => Promise<void>;
   onExportVWeb: () => void;
@@ -64,6 +67,7 @@ export interface HudCallbacks {
   onChestDeposit: (chest: ChestContainerState, bagIdx: number) => void;
   onChestWithdraw: (chest: ChestContainerState, chestIdx: number) => void;
   onOpenPlayersBoard: () => void;
+  onOpenSagaJournal: () => void;
   onSendChat: (text: string) => void;
   onModalChanged: (modal: ActiveModal) => void;
   onPixelRatioChange: (cap: number) => void;
@@ -100,6 +104,9 @@ export class HudAndMenus {
   private statusPillsEl!: HTMLDivElement;
   private forsakenBadgeEl!: HTMLButtonElement;
   private playersBadgeEl!: HTMLButtonElement;
+  private taskTrackerEl!: HTMLDivElement;
+  private taskTrackerVisible = true;
+  private lastTaskSig = "";
   private chatMessagesEl!: HTMLDivElement;
   private chatInputEl!: HTMLInputElement;
   private chatHistory: ChatMessage[] = [];
@@ -125,6 +132,7 @@ export class HudAndMenus {
   private minimapRenderCx = 0;
   private minimapRenderCz = 0;
   private lastMinimapDrawKey = "";
+  private minimapSampleBuf: [number, BiomeId] = [0, BiomeId.Meadows];
   private projVec = new THREE.Vector3();
 
   // Dirty-check HUD caches (eliminates 60 Hz Blink Style/Layout & Oilpan DOM GC churn)
@@ -234,6 +242,7 @@ export class HudAndMenus {
         <button class="players-badge" id="players-badge">👥 Online: 1 [P]</button>
         <button class="forsaken-badge" id="forsaken-badge">[F] No Power</button>
         <div class="status-pills" id="status-pills"></div>
+        <div class="task-tracker" id="task-tracker" style="margin-top:6px;width:228px;background:rgba(16,13,11,0.82);border:1px solid #594b34;border-radius:6px;padding:6px 8px;font-size:11px;color:#eadfc9;pointer-events:auto;"></div>
       </div>
       <div class="vitals-cluster">
         <div class="food-slots" id="food-slots"></div>
@@ -270,7 +279,7 @@ export class HudAndMenus {
       </div>
       <div class="toast-feed" id="toast-feed"></div>
       <div id="controls-pill" style="position:absolute;bottom:0;left:50%;transform:translateX(-50%);background:rgba(16,13,11,0.78);border:1px solid #4d4741;border-radius:4px;padding:4px 10px;font-size:12px;color:#d6c9b4;">
-        WASD Move • Shift Sprint • Space Jump • LClick/J Attack/Build • E Interact • Tab Bag • B Build • M Map • P Players • T Chat • H Hide
+        WASD Move • Shift Sprint • Space Jump • LClick Attack/Build • E Interact • Tab Bag • B Build • M Map • J Saga • P/O Players • T Chat • H Hide
       </div>
     `;
     this.root.appendChild(this.hudEl);
@@ -300,6 +309,7 @@ export class HudAndMenus {
     this.statusPillsEl = this.hudEl.querySelector("#status-pills")!;
     this.forsakenBadgeEl = this.hudEl.querySelector("#forsaken-badge")!;
     this.playersBadgeEl = this.hudEl.querySelector("#players-badge")!;
+    this.taskTrackerEl = this.hudEl.querySelector("#task-tracker")!;
     this.chatMessagesEl = this.hudEl.querySelector("#chat-messages")!;
     this.chatInputEl = this.hudEl.querySelector("#chat-input")!;
     this.promptEl = this.hudEl.querySelector("#interact-prompt")!;
@@ -394,6 +404,77 @@ export class HudAndMenus {
     el?.classList.toggle("hidden", !this.controlsHelpVisible);
   }
 
+  public toggleTaskTracker(): void {
+    this.taskTrackerVisible = !this.taskTrackerVisible;
+    this.taskTrackerEl.classList.toggle("hidden", !this.taskTrackerVisible);
+  }
+
+  public updateTaskTracker(activeTasks: SagaTaskDef[], completedCount: number, totalCount: number): void {
+    const sig = `${completedCount}|${activeTasks.map((t) => t.id).join(",")}`;
+    if (sig === this.lastTaskSig) return;
+    this.lastTaskSig = sig;
+    const rows = activeTasks
+      .map(
+        (t) => `<div style="margin-top:4px;padding-top:4px;border-top:1px solid rgba(255,255,255,0.08)">
+          <div style="font-weight:700;color:${t.priority === "primary" ? "#f4c96b" : "#d8cebb"}">${this.escapeHtml(t.title)}</div>
+          <div style="color:#a89c86;font-size:10px">${this.escapeHtml(t.hint)}</div>
+        </div>`
+      )
+      .join("");
+    this.taskTrackerEl.innerHTML = `
+      <div style="display:flex;justify-content:space-between;align-items:center">
+        <strong style="color:#f0c26b">Viking Saga (${completedCount}/${totalCount})</strong>
+        <button id="btn-saga-all" style="background:#3a2f22;color:#f0c26b;border:1px solid #6c5736;border-radius:3px;padding:1px 6px;font-size:10px;cursor:pointer">All</button>
+      </div>
+      ${rows || '<div style="margin-top:4px;color:#8ee38e">All Saga tasks complete!</div>'}
+    `;
+    this.taskTrackerEl.querySelector("#btn-saga-all")?.addEventListener("click", () => {
+      this.cb.onOpenSagaJournal();
+    });
+  }
+
+  public renderSagaJournalModal(completedIds: Set<string>): void {
+    let sectionsHtml = "";
+    for (let ph = 0; ph < SAGA_PHASE_NAMES.length; ph++) {
+      const tasks = SAGA_TASKS.filter((t) => t.phase === ph);
+      const doneInPhase = tasks.filter((t) => completedIds.has(t.id)).length;
+      const itemsHtml = tasks
+        .map((t) => {
+          const done = completedIds.has(t.id);
+          return `<div style="display:flex;justify-content:space-between;gap:8px;padding:5px 8px;border-bottom:1px solid rgba(255,255,255,0.07);opacity:${done ? 0.65 : 1}">
+            <div>
+              <div style="font-weight:700;color:${done ? "#8ee38e" : t.priority === "primary" ? "#f4c96b" : "#ece2cf"}">${done ? "[OK] " : ""}${this.escapeHtml(t.title)}</div>
+              <div style="font-size:11px;color:#a89c86">${this.escapeHtml(t.hint)}</div>
+            </div>
+            <span style="font-size:11px;color:${done ? "#8ee38e" : "#8c8273"}">${done ? "Done" : "Active"}</span>
+          </div>`;
+        })
+        .join("");
+      sectionsHtml += `<div style="margin-bottom:10px">
+        <div style="font-weight:700;color:#f0c26b;margin-bottom:4px">${this.escapeHtml(SAGA_PHASE_NAMES[ph])} (${doneInPhase}/${tasks.length})</div>
+        <div style="background:rgba(0,0,0,0.28);border:1px solid #493f32;border-radius:4px">${itemsHtml}</div>
+      </div>`;
+    }
+    this.modalEl.innerHTML = `
+      <div class="panel" style="width:min(760px,94vw);max-height:84vh;overflow:auto">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">
+          <h2>Viking Saga Quest Journal (${completedIds.size}/${SAGA_TASKS.length})</h2>
+          <button id="btn-close-saga" class="btn">Close [Esc]</button>
+        </div>
+        ${sectionsHtml}
+      </div>
+    `;
+    this.modalEl.querySelector("#btn-close-saga")?.addEventListener("click", () => this.setModal("none"));
+  }
+
+  private renderItemIconHtml(def: { icon: string; iconUrl?: string } | null, sizePx = 28): string {
+    if (!def) return "";
+    if (def.iconUrl) {
+      return `<img src="${def.iconUrl}" alt="" style="width:${sizePx}px;height:${sizePx}px;object-fit:contain;image-rendering:pixelated" onerror="this.style.display='none';this.nextElementSibling.style.display='inline'" /><span class="hotbar-icon" style="display:none">${def.icon}</span>`;
+    }
+    return `<span class="hotbar-icon">${def.icon}</span>`;
+  }
+
   public setModal(
     modal: ActiveModal,
     player?: PlayerController,
@@ -441,13 +522,13 @@ export class HudAndMenus {
     const defaultWs = defaultSignalingUrl();
     const urlParams =
       typeof window !== "undefined" ? new URLSearchParams(window.location.search) : null;
-    const prefillRoom = (urlParams?.get("room") || "").toUpperCase();
+    const prefillRoom = (urlParams?.get("room") || DEFAULT_ROOM_CODE).toUpperCase();
 
     this.modalEl.innerHTML = `
       <div class="panel title-panel">
         <h1>VALHEIM WEB EDITION</h1>
         <p style="color:var(--text-muted);margin-top:0">
-          Open-world Norse survival, structural building, Gerstner sailing &amp; 10-player WebRTC co-op.
+          Open-world Norse survival, 3D WebGPU/WebGL2 world, sailing &amp; cross-engine Godot/Three.js WebRTC P2P co-op.
         </p>
         <div class="grid-2" style="margin-bottom:12px">
           <label style="display:flex;flex-direction:column;gap:4px;font-size:14px">
@@ -457,15 +538,15 @@ export class HudAndMenus {
           <label style="display:flex;flex-direction:column;gap:4px;font-size:14px">
             World Seed
             <div style="display:flex;gap:6px">
-              <input id="lobby-seed" class="input-field" value="VALHEIM" style="flex:1" />
+              <input id="lobby-seed" class="input-field" value="MIDGARD" style="flex:1" />
               <button id="btn-rand-seed" class="btn" type="button">🎲</button>
             </div>
           </label>
         </div>
         <div style="margin-bottom:14px">
           <label style="display:flex;flex-direction:column;gap:4px;font-size:13px;color:var(--text-muted)">
-            Co-op Signaling URL (for online play: wss://...trycloudflare.com or ws://LAN-IP:8080)
-            <input id="lobby-ws-url" class="input-field" value="${defaultWs}" placeholder="wss://your-tunnel.trycloudflare.com" />
+            Co-op Signaling URL (shared with Godot Web Edition: wss://valheim.298787.xyz or ws://127.0.0.1:8012)
+            <input id="lobby-ws-url" class="input-field" value="${defaultWs}" placeholder="wss://valheim.298787.xyz" />
           </label>
         </div>
         <div style="display:flex;flex-wrap:wrap;gap:10px;margin-bottom:16px">
@@ -478,7 +559,7 @@ export class HudAndMenus {
           </label>
         </div>
         <div style="border-top:1px solid var(--border-iron);padding-top:12px;display:flex;gap:8px;align-items:center;flex-wrap:wrap">
-          <input id="lobby-room-code" class="input-field" value="${prefillRoom}" placeholder="Room Code (e.g. ODIN74)" style="width:240px;text-transform:uppercase" />
+          <input id="lobby-room-code" class="input-field" value="${prefillRoom}" placeholder="Room Code (e.g. MIDGARD)" style="width:240px;text-transform:uppercase" />
           <button id="btn-join-coop" class="btn">Join Co-op Room</button>
           <span id="lobby-status" style="font-size:13px;color:var(--accent-gold)"></span>
         </div>
@@ -512,9 +593,15 @@ export class HudAndMenus {
       const wsUrl = normalizeSignalingUrl(wsInput.value || defaultWs);
       wsInput.value = wsUrl;
       saveSignalingUrl(wsUrl);
-      statusEl.textContent = `Connecting to ${wsUrl}...`;
+      const roomCode = (codeInput.value.trim() || DEFAULT_ROOM_CODE).toUpperCase();
+      statusEl.textContent = `Hosting ${roomCode} on ${wsUrl}...`;
       try {
-        const code = await this.cb.onHostOnline(nameInput.value || "Viking", seedInput.value || "VALHEIM", wsUrl);
+        const code = await this.cb.onHostOnline(
+          nameInput.value || "Viking",
+          seedInput.value || "MIDGARD",
+          wsUrl,
+          roomCode
+        );
         statusEl.textContent = `Room: ${code}`;
       } catch (err) {
         statusEl.textContent = String((err as Error).message);
@@ -557,12 +644,13 @@ export class HudAndMenus {
           s &&
           (inv.equippedWeaponId === s.itemId ||
             inv.equippedShieldId === s.itemId ||
+            inv.equippedHeadId === s.itemId ||
             inv.equippedChestId === s.itemId ||
             inv.equippedCapeId === s.itemId ||
             inv.equippedUtilityId === s.itemId);
         return `<button class="inv-slot" data-slot="${idx}" title="${def ? `${def.name} (${def.category})` : "Empty"}" style="${equipped ? "border-color:#f0c26b;background:#3a2c1c" : ""}">
           ${idx < 8 ? `<span class="hotbar-key">${idx + 1}</span>` : ""}
-          ${def ? `<span class="hotbar-icon">${def.icon}</span><span class="hotbar-qty">${s!.qty > 1 ? s!.qty : ""}</span>` : ""}
+          ${def ? `${this.renderItemIconHtml(def, 30)}<span class="hotbar-qty">${s!.qty > 1 ? s!.qty : ""}</span>` : ""}
         </button>`;
       })
       .join("");
@@ -660,7 +748,11 @@ export class HudAndMenus {
         const costText = Object.entries(p.cost)
           .map(([k, n]) => `${ITEMS[k]?.name || k}: ${n}`)
           .join(", ");
-        return `<button class="build-card" data-piece="${p.id}" style="opacity:${canAfford ? 1 : 0.6}">
+        const iconImg = p.iconUrl
+          ? `<img src="${p.iconUrl}" alt="" style="width:42px;height:42px;object-fit:contain;margin-bottom:4px" onerror="this.style.display='none'" />`
+          : "";
+        return `<button class="build-card" data-piece="${p.id}" style="opacity:${canAfford ? 1 : 0.6};display:flex;flex-direction:column;align-items:center;text-align:center">
+          ${iconImg}
           <div style="font-weight:700">${p.name}</div>
           <div style="font-size:12px;color:${canAfford ? "#b2e39a" : "#e3948a"}">${costText}</div>
         </button>`;
@@ -1030,7 +1122,7 @@ export class HudAndMenus {
           const active = idx === player.inventory.selectedHotbar;
           return `<button class="hotbar-slot ${active ? "active" : ""}" data-hb="${idx}">
             <span class="hotbar-key">${idx + 1}</span>
-            ${def ? `<span class="hotbar-icon">${def.icon}</span><span class="hotbar-label">${def.name}</span>${s!.qty > 1 ? `<span class="hotbar-qty">${s!.qty}</span>` : ""}` : ""}
+            ${def ? `${this.renderItemIconHtml(def, 28)}<span class="hotbar-label">${def.name}</span>${s!.qty > 1 ? `<span class="hotbar-qty">${s!.qty}</span>` : ""}` : ""}
           </button>`;
         })
         .join("");
@@ -1103,7 +1195,7 @@ export class HudAndMenus {
           const f = player.foods[i];
           const def = f ? ITEMS[f.itemId] : null;
           return `<div class="food-slot ${f ? "filled" : ""}">
-            ${def && f ? `<span>${def.icon}</span><span class="food-timer">${Math.ceil(f.remainingSec / 60)}m</span>` : `<span style="font-size:10px">Food</span>`}
+            ${def && f ? `${this.renderItemIconHtml(def, 22)}<span class="food-timer">${Math.ceil(f.remainingSec / 60)}m</span>` : `<span style="font-size:10px">Food</span>`}
           </div>`;
         })
         .join("");
@@ -1361,8 +1453,8 @@ export class HudAndMenus {
         if (!this.exploredZones.has(`${czx},${czz}`)) {
           mCtx.fillStyle = "#0e1318";
         } else {
-          const [h, b] = sampler.sampleBiomeAndHeight(wx, wz);
-          mCtx.fillStyle = this.biomeColor(h, b);
+          sampler.sampleBiomeAndHeightInto(wx, wz, this.minimapSampleBuf);
+          mCtx.fillStyle = this.biomeColor(this.minimapSampleBuf[0], this.minimapSampleBuf[1]);
         }
         mCtx.fillRect(x, y, step, step);
       }

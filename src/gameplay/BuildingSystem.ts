@@ -18,12 +18,14 @@ import {
   BUILD_PIECE_BY_TYPE_ID,
   BuildPieceDef,
   MaterialTier,
+  StationType,
 } from "../shared/gameData";
 import { GameTextureSet } from "../engine/TextureFactory";
+import { cloneStaticGlb } from "../engine/AssetLibrary";
 import { createBuildGhostMaterial } from "../materials/FoliageMaterial";
 import { SHIP_CONFIGS, ShipBuoyancyController, ShipKind } from "../physics/ShipBuoyancy";
 import { SmokeSimulationManager } from "../physics/SmokeSimulation";
-import { ChestContainerState } from "./InventoryAndCrafting";
+import { ChestContainerState, InventoryAndCrafting } from "./InventoryAndCrafting";
 
 export interface MaterialSpec {
   maxSupport: number;
@@ -227,6 +229,7 @@ export class StructuralIntegrityGraph {
 
 export interface PlacedBuildingZdo {
   zdoId: number;
+  uid?: string;
   pieceTypeId: number;
   pos: { x: number; y: number; z: number };
   rotStep: number;
@@ -235,8 +238,15 @@ export interface PlacedBuildingZdo {
   portalTag?: string;
   fireLit?: boolean;
   fireSmothered?: boolean;
+  doorOpen?: boolean;
+  // Zero-tick timestamp catch-up queue for processors & beehives (matches Godot)
+  procQueued?: number;
+  procOutput?: number;
+  procOutputItem?: string;
+  procLastTime?: number;
   collider: RAPIER_TYPES.Collider;
-  mesh: THREE.Mesh;
+  mesh: THREE.Object3D;
+  fallbackMesh: THREE.Mesh;
   fireLight?: THREE.PointLight;
 }
 
@@ -283,8 +293,8 @@ export class BuildingSystem {
     this.rotStep = (this.rotStep + delta + 16) % 16;
   }
 
-  public getNearbyStations(x: number, y: number, z: number): Set<"workbench" | "forge" | "campfire" | "cauldron" | "artisan" | "galdr" | "hand"> {
-    const out = new Set<"workbench" | "forge" | "campfire" | "cauldron" | "artisan" | "galdr" | "hand">(["hand"]);
+  public getNearbyStations(x: number, y: number, z: number): Set<StationType> {
+    const out = new Set<StationType>(["hand"]);
     for (const b of this.buildings.values()) {
       const def = BUILD_PIECE_BY_TYPE_ID.get(b.pieceTypeId);
       if (!def) continue;
@@ -292,6 +302,11 @@ export class BuildingSystem {
       if (def.isWorkbench && dist <= 20) out.add("workbench");
       if (def.isForge && dist <= 12) out.add("forge");
       if (def.isCauldron && dist <= 12) out.add("cauldron");
+      if (def.isArtisan && dist <= 14) out.add("artisan");
+      if (def.isBlackForge && dist <= 14) {
+        out.add("black_forge");
+        out.add("galdr");
+      }
       if (def.isFire && !b.fireSmothered && dist <= 10) out.add("campfire");
     }
     return out;
@@ -533,10 +548,14 @@ export class BuildingSystem {
     };
     this.graph.addNode(node, neighborIds);
 
+    const rootGroup = new THREE.Group();
+    rootGroup.position.set(pos.x, pos.y, pos.z);
+    rootGroup.quaternion.copy(quat);
+
     const tex =
       def.tier === MaterialTier.Stone || def.tier === MaterialTier.BlackMarble
         ? this.textures.stoneTex
-        : def.id === "wood_roof"
+        : def.id.startsWith("wood_roof")
           ? this.textures.thatchTex
           : this.textures.woodTex;
     const mat = new THREE.MeshStandardMaterial({
@@ -544,18 +563,27 @@ export class BuildingSystem {
       map: tex,
       roughness: 0.85,
     });
-    const mesh = new THREE.Mesh(
+    const fallbackMesh = new THREE.Mesh(
       new THREE.BoxGeometry(def.size[0], def.size[1], def.size[2]),
       mat
     );
-    mesh.position.set(pos.x, pos.y, pos.z);
-    mesh.quaternion.copy(quat);
-    mesh.castShadow = true;
-    mesh.receiveShadow = true;
+    fallbackMesh.castShadow = true;
+    fallbackMesh.receiveShadow = true;
     if (def.id === "wood_roof") {
-      mesh.rotation.x = 0.42; // 24 deg pitched roof look
+      fallbackMesh.rotation.x = 0.42;
     }
-    this.scene.add(mesh);
+    rootGroup.add(fallbackMesh);
+    this.scene.add(rootGroup);
+
+    if (def.glbPath) {
+      void cloneStaticGlb(def.glbPath).then((glb) => {
+        if (!glb || !this.buildings.has(zdoId)) return;
+        // Godot GLBs have origin at bottom center (0, 0, 0); align to cuboid center
+        glb.position.y = -def.size[1] * 0.5;
+        rootGroup.add(glb);
+        fallbackMesh.visible = false;
+      });
+    }
 
     let fireLight: THREE.PointLight | undefined;
     if (def.isFire) {
@@ -580,6 +608,7 @@ export class BuildingSystem {
 
     this.buildings.set(zdoId, {
       zdoId,
+      uid: `b_${zdoId}`,
       pieceTypeId,
       pos: { ...pos },
       rotStep,
@@ -588,12 +617,89 @@ export class BuildingSystem {
       portalTag: def.isPortal ? "HOME" : undefined,
       fireLit: Boolean(def.isFire),
       fireSmothered: false,
+      doorOpen: false,
+      procQueued: 0,
+      procOutput: 0,
+      procLastTime: 0,
       collider,
-      mesh,
+      mesh: rootGroup,
+      fallbackMesh,
       fireLight,
     });
 
     return { zdoId, stability, isShip: false };
+  }
+
+  public toggleDoor(zdoId: number, forcedOpen?: boolean): boolean | null {
+    const b = this.buildings.get(zdoId);
+    if (!b) return null;
+    const def = BUILD_PIECE_BY_TYPE_ID.get(b.pieceTypeId);
+    if (!def?.isDoor) return null;
+    b.doorOpen = forcedOpen !== undefined ? forcedOpen : !b.doorOpen;
+    const baseRot = (b.rotStep * Math.PI) / 8;
+    b.mesh.rotation.set(0, baseRot + (b.doorOpen ? Math.PI * 0.48 : 0), 0);
+    // Open doors disable solid collider so players & bots pass cleanly through (matches Godot V12)
+    b.collider.setSensor(b.doorOpen);
+    return b.doorOpen;
+  }
+
+  public interactProcessorOrBeehive(
+    zdoId: number,
+    inventory: InventoryAndCrafting,
+    worldTimeSec: number
+  ): string | null {
+    const b = this.buildings.get(zdoId);
+    if (!b) return null;
+    const def = BUILD_PIECE_BY_TYPE_ID.get(b.pieceTypeId);
+    if (!def) return null;
+
+    if (def.isBeehive) {
+      const elapsed = Math.max(0, worldTimeSec - (b.procLastTime || 0));
+      const ready = Math.min(4, Math.floor(elapsed / 90) + (b.procOutput || 0));
+      if (ready > 0) {
+        inventory.addItem("honey", ready);
+        b.procOutput = 0;
+        b.procLastTime = worldTimeSec;
+        return `Harvested ${ready}x Honey from Beehive!`;
+      }
+      if (!b.procLastTime) b.procLastTime = worldTimeSec;
+      return "The bees are happy (making Honey...)";
+    }
+
+    if (!def.isProcessor) return null;
+    // Catch-up simulation (0 B/s idle, matches Godot ProcessingStation.simulate_to_time)
+    const cycleSec = 15;
+    if ((b.procQueued || 0) > 0 && b.procLastTime) {
+      const done = Math.min(b.procQueued || 0, Math.floor((worldTimeSec - b.procLastTime) / cycleSec));
+      if (done > 0) {
+        b.procQueued = (b.procQueued || 0) - done;
+        b.procOutput = (b.procOutput || 0) + done;
+        b.procLastTime = (b.procLastTime || 0) + done * cycleSec;
+      }
+    }
+    if ((b.procOutput || 0) > 0 && b.procOutputItem) {
+      const outQty = b.procOutput!;
+      inventory.addItem(b.procOutputItem, outQty);
+      b.procOutput = 0;
+      return `Collected ${outQty}x ${b.procOutputItem.replace(/_/g, " ")}`;
+    }
+    const rules: Record<string, Array<[string, string]>> = {
+      charcoal_kiln: [["wood", "coal"]],
+      smelter: [["copper_ore", "copper"], ["tin_ore", "tin"], ["scrap_iron", "iron"], ["silver_ore", "silver"]],
+      blast_furnace: [["black_metal_scrap", "black_metal"], ["flametal_ore", "flametal"]],
+      spinning_wheel: [["flax", "linen_thread"]],
+      windmill: [["barley", "barley_flour"]],
+    };
+    for (const [inp, out] of rules[def.isProcessor] || []) {
+      if (inventory.countItem(inp) > 0) {
+        inventory.removeItem(inp, 1);
+        b.procQueued = (b.procQueued || 0) + 1;
+        b.procOutputItem = out;
+        if (!b.procLastTime || b.procQueued === 1) b.procLastTime = worldTimeSec;
+        return `Loaded ${inp.replace(/_/g, " ")} -> ${out.replace(/_/g, " ")} (${b.procQueued} queued)`;
+      }
+    }
+    return `No matching input material for ${def.name}`;
   }
 
   public removePiece(zdoId: number): BuildPieceDef | null {
@@ -603,7 +709,7 @@ export class BuildingSystem {
 
     this.world.removeCollider(b.collider, false);
     this.scene.remove(b.mesh);
-    b.mesh.geometry.dispose();
+    b.fallbackMesh.geometry.dispose();
     if (b.fireLight) this.scene.remove(b.fireLight);
     this.chests.delete(zdoId);
     this.buildings.delete(zdoId);
@@ -641,22 +747,22 @@ export class BuildingSystem {
     this.world.createCollider(colDesc, body);
 
     const grp = new THREE.Group();
+    const fallbackShip = new THREE.Group();
     const hull = new THREE.Mesh(
       new THREE.BoxGeometry(cfg.halfExtents[0] * 2, cfg.halfExtents[1] * 2, cfg.halfExtents[2] * 2),
       new THREE.MeshStandardMaterial({ map: this.textures.woodTex, color: 0x7c532e, roughness: 0.85 })
     );
     hull.castShadow = true;
     hull.receiveShadow = true;
-    grp.add(hull);
+    fallbackShip.add(hull);
 
-    // Mast & Viking striped sail (offset slightly forward so captain at stern has clear view)
     if (kind !== "raft") {
       const mast = new THREE.Mesh(
         new THREE.CylinderGeometry(0.12, 0.16, cfg.halfExtents[2] * 1.15, 6),
         new THREE.MeshStandardMaterial({ color: 0x4f341b })
       );
       mast.position.set(0, cfg.halfExtents[2] * 0.58, -cfg.halfExtents[2] * 0.12);
-      grp.add(mast);
+      fallbackShip.add(mast);
 
       const sail = new THREE.Mesh(
         new THREE.PlaneGeometry(cfg.halfExtents[0] * 1.85, cfg.halfExtents[2] * 0.65),
@@ -667,8 +773,16 @@ export class BuildingSystem {
         })
       );
       sail.position.set(0, cfg.halfExtents[2] * 0.72, -cfg.halfExtents[2] * 0.12 + 0.2);
-      grp.add(sail);
+      fallbackShip.add(sail);
     }
+    grp.add(fallbackShip);
+
+    void cloneStaticGlb(`./assets/models/world/ships/ship_${kind}.glb`).then((glb) => {
+      if (!glb || !this.ships.has(zdoId)) return;
+      glb.position.y = -cfg.halfExtents[1] * 0.7;
+      grp.add(glb);
+      fallbackShip.visible = false;
+    });
 
     grp.position.set(pos.x, pos.y, pos.z);
     grp.quaternion.copy(quat);

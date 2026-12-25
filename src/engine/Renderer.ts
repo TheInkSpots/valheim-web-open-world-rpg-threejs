@@ -22,6 +22,7 @@ export class GameRenderer {
   private skyMesh: THREE.Mesh;
   private sunDisc: THREE.Mesh;
   private mistShell: THREE.Mesh;
+  private shadowFrameCounter = 0;
 
   constructor(private canvas: HTMLCanvasElement) {
     this.scene = new THREE.Scene();
@@ -104,6 +105,8 @@ export class GameRenderer {
     this.renderer.toneMappingExposure = 1.05;
     this.renderer.shadowMap.enabled = true;
     this.renderer.shadowMap.type = THREE.PCFShadowMap;
+    this.sunLight.shadow.autoUpdate = false;
+    this.sunLight.shadow.needsUpdate = true;
 
     await this.renderer.init();
 
@@ -141,9 +144,16 @@ export class GameRenderer {
     const ly = (Math.max(0.18, Math.abs(sunY) * 0.9) / dirLen) * 58;
     const lz = (sunZ / dirLen) * 58;
 
-    this.sunLight.position.set(playerPos.x + lx, playerPos.y + ly, playerPos.z + lz);
-    this.sunLight.target.position.set(playerPos.x, playerPos.y, playerPos.z);
+    // Snap shadow camera anchor to 2m grid to avoid sub-texel shimmer & cut shadow updates to 30Hz
+    const snapX = Math.round(playerPos.x * 0.5) * 2;
+    const snapY = Math.round(playerPos.y * 0.5) * 2;
+    const snapZ = Math.round(playerPos.z * 0.5) * 2;
+    this.sunLight.position.set(snapX + lx, snapY + ly, snapZ + lz);
+    this.sunLight.target.position.set(snapX, snapY, snapZ);
     this.sunLight.target.updateMatrixWorld();
+    if ((this.shadowFrameCounter++ & 1) === 0) {
+      this.sunLight.shadow.needsUpdate = true;
+    }
 
     this.skyMesh.position.set(playerPos.x, playerPos.y, playerPos.z);
     this.sunDisc.position.set(

@@ -159,82 +159,69 @@ describe("WebRTC Binary ArrayBuffer Codec & Node.js Signaling Server", () => {
     expect(carve.radiusCm).toBe(100);
   });
 
-  it("runs signaling room lifecycle, 10-peer limit, SDP/ICE relay, and HOST_MIGRATE", async () => {
+  it("runs Godot-compatible signaling room lifecycle, 10-peer limit, SDP/ICE relay, and host disconnect", async () => {
     const srv = await startSignalingServer(0, "127.0.0.1");
     const url = `ws://127.0.0.1:${srv.port}`;
 
     const hostWs = new WebSocket(url);
     await new Promise<void>((r) => hostWs.once("open", r));
-    hostWs.send(JSON.stringify({ type: "CREATE_ROOM", worldSeed: "ODIN99", playerName: "Ragnar", maxPlayers: 10 }));
-    const created = await waitForType(hostWs, "ROOM_CREATED");
-    expect(created.type).toBe("ROOM_CREATED");
-    const roomCode = String(created.roomCode);
+    hostWs.send(JSON.stringify({ type: "host", room: "ODIN99", name: "Ragnar" }));
+    const created = await waitForType(hostWs, "hosted");
+    expect(created.type).toBe("hosted");
+    expect(created.id).toBe(1);
+    const roomCode = String(created.room);
 
-    const peer1Ws = new WebSocket(url);
-    await new Promise<void>((r) => peer1Ws.once("open", r));
-    const hostPeerJoinedP = waitForType(hostWs, "PEER_JOINED");
-    const hostRosterP = waitForType(hostWs, "ROOM_PLAYERS");
-    peer1Ws.send(JSON.stringify({ type: "JOIN_ROOM", roomCode, playerName: "Freya" }));
-    const joined1 = await waitForType(peer1Ws, "ROOM_JOINED");
-    expect(joined1.type).toBe("ROOM_JOINED");
-    expect(joined1.peerId).toBe(1);
+    const peer2Ws = new WebSocket(url);
+    await new Promise<void>((r) => peer2Ws.once("open", r));
+    const hostPeerJoinedP = waitForType(hostWs, "peer_joined");
+    peer2Ws.send(JSON.stringify({ type: "join", room: roomCode, name: "Freya" }));
+    const joined2 = await waitForType(peer2Ws, "joined");
+    expect(joined2.type).toBe("joined");
+    expect(joined2.id).toBe(2);
+    expect(joined2.host_id).toBe(1);
     const hostNotif = await hostPeerJoinedP;
-    expect(hostNotif.type).toBe("PEER_JOINED");
-    expect(hostNotif.peerId).toBe(1);
-    expect(hostNotif.playerName).toBe("Freya");
-    const roster = await hostRosterP;
-    expect(Array.isArray(roster.players)).toBe(true);
-    expect((roster.players as unknown[]).length).toBe(2);
+    expect(hostNotif.type).toBe("peer_joined");
+    expect(hostNotif.id).toBe(2);
+    expect(hostNotif.name).toBe("Freya");
 
-    // Chat broadcast to all peers in room
-    const chatOnHost = waitForType(hostWs, "CHAT_MSG");
-    const chatOnPeer = waitForType(peer1Ws, "CHAT_MSG");
-    peer1Ws.send(JSON.stringify({ type: "CHAT_MSG", text: "Skol!" }));
-    const cHost = await chatOnHost;
-    const cPeer = await chatOnPeer;
-    expect(cHost.senderName).toBe("Freya");
-    expect(cHost.text).toBe("Skol!");
-    expect(cPeer.text).toBe("Skol!");
-
-    // WSS fallback state relay peer1 -> host
-    const relayOnHost = waitForType(hostWs, "RELAY_STATE");
-    peer1Ws.send(JSON.stringify({ type: "RELAY_STATE", state: { pos: { x: 3, y: 8, z: 4 }, yawRad: 1, hp: 25, flags: 0, animState: 0 } }));
-    const relayed = await relayOnHost;
-    expect(relayed.fromPeerId).toBe(1);
-
-    // Relay offer host -> peer1
-    const offerWait = waitForType(peer1Ws, "SIGNAL_OFFER");
-    hostWs.send(JSON.stringify({ type: "SIGNAL_OFFER", targetPeerId: 1, sdp: { type: "offer", sdp: "dummy" } }));
+    // Relay offer host -> peer2 & candidate peer2 -> host
+    const offerWait = waitForType(peer2Ws, "offer");
+    hostWs.send(JSON.stringify({ type: "offer", to: 2, sdp: "v=0 dummy" }));
     const offer = await offerWait;
-    expect(offer.type).toBe("SIGNAL_OFFER");
-    expect(offer.fromPeerId).toBe(0);
+    expect(offer.type).toBe("offer");
+    expect(offer.from).toBe(1);
 
-    // Fill remaining 8 slots (total 10), verify 11th gets ROOM_FULL
+    const iceWait = waitForType(hostWs, "candidate");
+    peer2Ws.send(JSON.stringify({ type: "candidate", to: 1, media: "0", index: 0, name: "candidate:1" }));
+    const ice = await iceWait;
+    expect(ice.type).toBe("candidate");
+    expect(ice.from).toBe(2);
+
+    // Fill remaining 8 slots (total 10), verify 11th gets error
     const extraClients: WebSocket[] = [];
-    for (let i = 2; i < 10; i++) {
+    for (let i = 3; i <= 10; i++) {
       const c = new WebSocket(url);
       await new Promise<void>((r) => c.once("open", r));
-      c.send(JSON.stringify({ type: "JOIN_ROOM", roomCode }));
-      const m = await waitForType(c, "ROOM_JOINED");
-      expect(m.peerId).toBe(i);
+      c.send(JSON.stringify({ type: "join", room: roomCode, name: `Viking${i}` }));
+      const m = await waitForType(c, "joined");
+      expect(m.id).toBe(i);
       extraClients.push(c);
     }
     const overflow = new WebSocket(url);
     await new Promise<void>((r) => overflow.once("open", r));
-    overflow.send(JSON.stringify({ type: "JOIN_ROOM", roomCode }));
+    overflow.send(JSON.stringify({ type: "join", room: roomCode, name: "Overflow" }));
     const fullMsg = await nextMsg(overflow);
-    expect(fullMsg.type).toBe("ERROR");
-    expect(fullMsg.code).toBe("ROOM_FULL");
+    expect(fullMsg.type).toBe("error");
+    expect(String(fullMsg.message)).toContain("full");
     overflow.close();
 
-    // Host disconnects -> Peer 1 elected new host via HOST_MIGRATE
-    const migrateWait = waitForType(peer1Ws, "HOST_MIGRATE");
+    // Host disconnects -> peer2 receives host_disconnected
+    const discWait = waitForType(peer2Ws, "host_disconnected");
     hostWs.close();
-    const migrate = await migrateWait;
-    expect(migrate.type).toBe("HOST_MIGRATE");
-    expect(migrate.newHostPeerId).toBe(1);
+    const disc = await discWait;
+    expect(disc.type).toBe("host_disconnected");
 
-    peer1Ws.close();
+    peer2Ws.close();
     for (const c of extraClients) c.close();
     await srv.close();
   });

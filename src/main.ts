@@ -18,13 +18,17 @@ import { PlayerController } from "./gameplay/PlayerController";
 import { CreatureManager } from "./gameplay/CreatureAI";
 import { BossSystem } from "./gameplay/BossSystem";
 import { CombatSystem } from "./gameplay/CombatSystem";
-import { NetworkManager } from "./net/NetworkManager";
+import { NetworkManager, GodotEnemySnapshot, GodotShipSnapshot } from "./net/NetworkManager";
 import {
-  AnimState,
-  PLAYER_FLAG,
-  SnapshotEntityRecord,
-  SnapshotPlayerRecord,
-} from "./net/PacketCodec";
+  PERSISTENT_POSTURE_MASK,
+  PlayerActionId,
+  PlayerStateFlag,
+  VisualBuffFlag,
+  gdFloat,
+  gdInt,
+} from "./net/GodotRpcCodec";
+import { AnimatedCharacterRig } from "./engine/AssetLibrary";
+import { SAGA_TASKS, SagaTaskTracker } from "./shared/progressionTasks";
 import {
   FullVWebBundle,
   MapPin,
@@ -35,11 +39,14 @@ import {
 } from "./persistence/SaveManager";
 import { ActiveModal, HudAndMenus, RemotePlayerHudInfo } from "./ui/HudAndMenus";
 import {
+  BUILD_PIECE_BY_ID,
   BUILD_PIECE_BY_TYPE_ID,
   BiomeId,
   FORSAKEN_BOSSES,
   ITEMS,
   SkillId,
+  findBossById,
+  getGearGlbPath,
 } from "./shared/gameData";
 import { hashSeedString } from "./shared/prng";
 import { sampleOceanHeight } from "./shared/oceanCpu";
@@ -49,11 +56,20 @@ interface RemotePeerVisual {
   peerId: number;
   name: string;
   mesh: THREE.Group;
+  rig: AnimatedCharacterRig;
+  bubbleMesh: THREE.Mesh;
   targetPos: THREE.Vector3;
   pos: THREE.Vector3;
+  vel: THREE.Vector3;
   yawRad: number;
   hp: number;
+  maxHp: number;
   pvp: boolean;
+  flags: number;
+  onShipUid: string;
+  shipLocalPos: THREE.Vector3;
+  shipLocalYaw: number;
+  lastEquipSig: string;
 }
 
 class ValheimGameApp {
@@ -81,9 +97,12 @@ class ValheimGameApp {
   private bossSystem!: BossSystem;
   private combat!: CombatSystem;
   private hud!: HudAndMenus;
+  private saga = new SagaTaskTracker();
+  private comboStep = 0;
 
   private remotePeers = new Map<number, RemotePeerVisual>();
-  private worldSeedStr = "VALHEIM";
+  private worldSeedStr = "MIDGARD";
+  private worldSeedNum = 158892459;
   private worldTime = 600; // Crisp sunlit morning start (dayProgress = 0.33)
   private dayLengthSec = 1800; // 30-min real-time day (README §2)
   private stormIntensity = 0.25;
@@ -91,10 +110,14 @@ class ValheimGameApp {
   private exploredZones = new Set<string>();
   private mapPins: MapPin[] = [];
   private started = false;
+  private sagaEvalAccum = 0;
 
   private smokeTickAccum = 0;
   private smokeHeadCheckAccum = 0;
   private footstepAccum = 0;
+  private promptAccum = 0;
+  private cachedPrompt: string | null = null;
+  private playerSampleBuf: [number, BiomeId] = [8, BiomeId.Meadows];
   private inSmokeNow = false;
   private lastBuildPos: { x: number; y: number; z: number } | null = null;
   private firePositionsBuf: Array<{ x: number; z: number }> = [];
@@ -117,14 +140,14 @@ class ValheimGameApp {
         this.network.startSolo(seed, name);
         await this.enterWorld(name, seed, loadExisting);
       },
-      onHostOnline: async (name, seed, wsUrl) => {
-        const res = await this.network.hostOnlineRoom(seed, name, wsUrl);
+      onHostOnline: async (name, seed, wsUrl, roomCode) => {
+        const res = await this.network.hostOnlineRoom(seed, name, wsUrl, roomCode);
         await this.enterWorld(name, seed, false);
         return res.roomCode;
       },
       onJoinOnline: async (name, roomCode, wsUrl) => {
         const res = await this.network.joinOnlineRoom(roomCode, name, wsUrl);
-        await this.enterWorld(name, res.worldSeed, false);
+        await this.enterWorld(name, res.roomCode || "MIDGARD", false);
       },
       onImportVWeb: async (file) => {
         const text = await file.text();
@@ -152,8 +175,9 @@ class ValheimGameApp {
         const chests = this.building.getNearbyChests(pos.x, pos.y, pos.z);
         const res = this.inventory.craftAtomic(recipeId, stations, chests);
         if (res.ok) {
+          this.saga.recordEvent("item_crafted", recipeId);
           this.audio.playSfx("build", pos);
-          this.hud.addToast(`Crafted ${recipeId.replace("_", " ")}`);
+          this.hud.addToast(`Crafted ${recipeId.replace(/_/g, " ")}`);
         } else if (res.reason) {
           this.hud.addToast(res.reason);
         }
@@ -181,10 +205,13 @@ class ValheimGameApp {
       onActivateForsakenPower: () => {
         if (this.player.activateForsakenPower()) {
           this.audio.playSfx("boss", this.charPhysics.currPos);
-          this.network.broadcastBossAndPower({
-            kind: "power",
-            powerIdx: this.player.activeForsakenPowerIdx,
-          });
+          const b = this.player.activeForsakenPowerIdx !== null ? FORSAKEN_BOSSES[this.player.activeForsakenPowerIdx] : null;
+          if (b) {
+            this.network.broadcastWorldDelta("forsaken_power_cast", {
+              boss_id: b.godotId,
+              pos: [this.charPhysics.currPos.x, this.charPhysics.currPos.y, this.charPhysics.currPos.z],
+            });
+          }
         }
       },
       onAddMapPin: (label, x, z) => {
@@ -211,12 +238,9 @@ class ValheimGameApp {
             );
             if (ok) {
               this.inventory.removeItem(s.itemId, s.qty);
-              this.network.broadcastContainerTx({
-                chestZdoId: chest.zdoId,
-                revision: rev,
-                slotIndex: i,
-                itemId: ITEMS[s.itemId].numId,
-                stackDelta: s.qty,
+              this.network.requestChestTransfer(`b_${chest.zdoId}`, rev, "deposit", {
+                item_id: s.itemId,
+                amount: gdInt(s.qty),
               });
               break;
             }
@@ -236,12 +260,9 @@ class ValheimGameApp {
         );
         if (ok) {
           this.inventory.addItem(s.itemId, s.qty);
-          this.network.broadcastContainerTx({
-            chestZdoId: chest.zdoId,
-            revision: rev,
-            slotIndex: chestIdx,
-            itemId: ITEMS[s.itemId].numId,
-            stackDelta: -s.qty,
+          this.network.requestChestTransfer(`b_${chest.zdoId}`, rev, "withdraw", {
+            slot: gdInt(chestIdx),
+            amount: gdInt(s.qty),
           });
         }
       },
@@ -261,6 +282,15 @@ class ValheimGameApp {
             this.buildRemotePlayerHudInfos(),
             this.worldSeedStr
           );
+        }
+      },
+      onOpenSagaJournal: () => {
+        if (!this.started) return;
+        if (this.hud.activeModal === "saga") {
+          this.hud.setModal("none");
+        } else {
+          this.hud.setModal("saga", this.player);
+          this.hud.renderSagaJournalModal(this.saga.completedIds);
         }
       },
       onSendChat: (text) => {
@@ -300,10 +330,13 @@ class ValheimGameApp {
   private async enterWorld(
     playerName: string,
     seedStr: string,
-    loadExisting: boolean
+    loadExisting: boolean,
+    forcedSeedNum?: number
   ): Promise<void> {
-    this.worldSeedStr = seedStr || "VALHEIM";
-    const seedNum = hashSeedString(this.worldSeedStr);
+    this.worldSeedStr = seedStr || "MIDGARD";
+    const seedNum = forcedSeedNum !== undefined ? forcedSeedNum : hashSeedString(this.worldSeedStr);
+    this.worldSeedNum = seedNum;
+    this.network.worldSeedInt = seedNum;
 
     if (this.physicsWorld) {
       this.streamer?.dispose();
@@ -386,8 +419,8 @@ class ValheimGameApp {
       this.audio
     );
 
-    const offsetAngle = this.network.myPeerId * 1.1;
-    const offsetRadius = this.network.myPeerId === 0 ? 0 : 2.8;
+    const offsetAngle = (this.network.myPeerId - 1) * 1.1;
+    const offsetRadius = this.network.myPeerId <= 1 ? 0 : 2.8;
     const spawnX = Math.cos(offsetAngle) * offsetRadius;
     const spawnZ = 4 + Math.sin(offsetAngle) * offsetRadius;
     const [spawnGroundY] = this.streamer.sampler.sampleBiomeAndHeight(spawnX, spawnZ);
@@ -401,9 +434,11 @@ class ValheimGameApp {
     this.charPhysics = new CharacterPhysics(this.R, this.physicsWorld.world, spawnPos);
     this.cameraRig.snapTo(spawnPos);
     this.streamer.update(spawnPos.x, spawnPos.z, this.worldTime, this.stormIntensity);
+    this.network.notifyTerrainReady(spawnPos);
 
     // Clear any stale remote peer meshes and spawn visuals for everyone already in the room
     for (const rp of this.remotePeers.values()) {
+      rp.rig.dispose();
       this.gameRenderer.scene.remove(rp.mesh);
     }
     this.remotePeers.clear();
@@ -440,6 +475,110 @@ class ValheimGameApp {
 
   private wireNetworkCallbacks(): void {
     this.network.setCallbacks({
+      onWorldMeta: (meta) => {
+        // Step 2 of Godot 4-step hydration: sync exact Host world seed & meta, then notify terrain ready
+        const needRebuild = !this.started || this.worldSeedNum !== meta.worldSeed;
+        const applyMeta = () => {
+          for (const bid of meta.defeatedBosses) {
+            const b = findBossById(bid);
+            if (b) this.bossSystem.defeatedBosses.add(b.index);
+          }
+          for (const bid of meta.hungTrophies) {
+            const b = findBossById(bid);
+            if (b) this.bossSystem.hungBosses.add(b.index);
+          }
+          this.streamer?.setHungBosses(this.bossSystem.hungBosses);
+          for (const bid of Object.keys(meta.discoveredBossAltars)) {
+            const b = findBossById(bid);
+            if (b) this.bossSystem.discoveredBossAltars.add(b.index);
+          }
+          if (this.charPhysics) {
+            this.network.notifyTerrainReady(this.charPhysics.currPos);
+          }
+        };
+        if (needRebuild) {
+          void this.enterWorld(this.network.localPlayerName, meta.worldName || String(meta.worldSeed), false, meta.worldSeed).then(applyMeta);
+        } else {
+          applyMeta();
+        }
+      },
+      onZoneDeltaBundle: (bundle) => {
+        if (!this.started) return;
+        for (const b of bundle.buildings || []) {
+          this.applyGodotBuildingDelta(b);
+        }
+      },
+      onWorldDelta: (deltaType, payload) => {
+        if (!this.started) return;
+        if (deltaType === "place_building") {
+          this.applyGodotBuildingDelta(payload);
+        } else if (deltaType === "remove_building") {
+          const uid = String(payload.uid || "");
+          for (const b of this.building.buildings.values()) {
+            if (b.uid === uid || `b_${b.zdoId}` === uid) {
+              this.building.removePiece(b.zdoId);
+              break;
+            }
+          }
+        } else if (deltaType === "toggle_door") {
+          const uid = String(payload.uid || "");
+          for (const b of this.building.buildings.values()) {
+            if (b.uid === uid || `b_${b.zdoId}` === uid) {
+              this.building.toggleDoor(b.zdoId, Boolean(payload.open));
+              break;
+            }
+          }
+        } else if (deltaType === "discover_altar") {
+          const b = findBossById(String(payload.boss_id || ""));
+          if (b) this.bossSystem.discoverBossAltar(b.index);
+        } else if (deltaType === "hang_trophy") {
+          const b = findBossById(String(payload.boss_id || ""));
+          if (b) {
+            this.bossSystem.hungBosses.add(b.index);
+            this.streamer.setHungBosses(this.bossSystem.hungBosses);
+          }
+        }
+      },
+      getHostWorldMeta: () => ({
+        worldSeed: this.worldSeedNum,
+        worldName: this.worldSeedStr || "Midgard",
+        worldId: `valheim-${this.worldSeedNum}`,
+        saveEpoch: 0,
+        defeatedBosses: [...this.bossSystem.defeatedBosses].map((i) => FORSAKEN_BOSSES[i]?.godotId).filter(Boolean),
+        hungTrophies: [...this.bossSystem.hungBosses].map((i) => FORSAKEN_BOSSES[i]?.godotId).filter(Boolean),
+        discoveredBossAltars: Object.fromEntries(
+          [...this.bossSystem.discoveredBossAltars].map((i) => {
+            const b = FORSAKEN_BOSSES[i];
+            const loc = this.streamer.sampler.getBossAltarLocation(i);
+            return [b.godotId, { x: loc.x, z: loc.z }];
+          })
+        ),
+        clockData: this.buildWorldClockDict(),
+      }),
+      getHostZoneDeltaBundle: (zones) => {
+        const zSet = new Set(zones.map((z) => `${z.x},${z.z}`));
+        const buildings: Array<Record<string, unknown>> = [];
+        for (const b of this.building.buildings.values()) {
+          const def = BUILD_PIECE_BY_TYPE_ID.get(b.pieceTypeId);
+          if (!def) continue;
+          const zk = `${Math.floor(b.pos.x / ZONE_SIZE)},${Math.floor(b.pos.z / ZONE_SIZE)}`;
+          if (!zSet.has(zk)) continue;
+          buildings.push({
+            uid: b.uid || `b_${b.zdoId}`,
+            piece_id: def.godotId || def.id,
+            pos: [gdFloat(b.pos.x), gdFloat(b.pos.y - def.size[1] * 0.5), gdFloat(b.pos.z)],
+            rot_y: gdFloat((b.rotStep * Math.PI) / 8),
+            door_open: Boolean(b.doorOpen),
+          });
+        }
+        return { buildings, removed_harvestables: {} };
+      },
+      onHostHydratePeer: (peerId) => {
+        if (!this.started) return;
+        const { enemies, ships } = this.buildHostEntitySnapshots();
+        if (enemies.length > 0) this.network.broadcastEnemySnapshot(enemies, peerId, true);
+        if (ships.length > 0) this.network.broadcastShipSnapshot(ships, peerId, true);
+      },
       onPlayersUpdated: (players) => {
         if (!this.started) return;
         const activeIds = new Set<number>();
@@ -451,10 +590,12 @@ class ValheimGameApp {
             this.createRemotePeerVisual(p.peerId, p.name);
           } else {
             existing.name = p.name;
+            existing.pvp = Boolean(p.pvp);
           }
         }
         for (const [pid, rp] of [...this.remotePeers.entries()]) {
           if (!activeIds.has(pid)) {
+            rp.rig.dispose();
             this.gameRenderer.scene.remove(rp.mesh);
             this.remotePeers.delete(pid);
           }
@@ -475,35 +616,19 @@ class ValheimGameApp {
             this.createRemotePeerVisual(peerId, displayName);
           }
           this.audio.playSfx("ui");
-          this.hud.addToast(`⚔️ ${displayName} entered the server!`);
-          this.hud.addChatMessage({
-            fromPeerId: -1,
-            senderName: "System",
-            text: `⚔️ ${displayName} entered the server.`,
-            timestamp: Date.now(),
-            system: true,
-          });
-          if (this.network.role === "host") {
-            this.network.broadcastZoneDelta(this.captureWorldDelta(), peerId);
-          }
+          this.hud.addToast(`${displayName} entered Midgard!`);
         }
       },
       onPeerLeft: (peerId, name) => {
         const rp = this.remotePeers.get(peerId);
-        const displayName = name || rp?.name || `Viking ${peerId}`;
+        const displayName = name || rp?.name || `Viking_${peerId}`;
         if (rp) {
+          rp.rig.dispose();
           this.gameRenderer.scene.remove(rp.mesh);
           this.remotePeers.delete(peerId);
         }
         if (this.started) {
-          this.hud.addToast(`${displayName} left the server`);
-          this.hud.addChatMessage({
-            fromPeerId: -1,
-            senderName: "System",
-            text: `${displayName} left the server.`,
-            timestamp: Date.now(),
-            system: true,
-          });
+          this.hud.addToast(`${displayName} departed`);
         }
       },
       onChatMessage: (msg) => {
@@ -512,171 +637,233 @@ class ValheimGameApp {
           this.audio.playSfx("ui");
         }
       },
-      onPeerStateRelay: (peerId, state) => {
+      onRemotePlayerState: (peerId, st) => {
         if (!this.started || peerId === this.network.myPeerId) return;
         let rp = this.remotePeers.get(peerId);
         if (!rp) {
           rp = this.createRemotePeerVisual(peerId, this.network.getPeerName(peerId));
         }
-        rp.targetPos.set(state.pos.x, state.pos.y, state.pos.z);
-        rp.yawRad = state.yawRad;
-        rp.hp = state.hp;
-        rp.pvp = Boolean(state.flags & PLAYER_FLAG.PVP);
+        rp.targetPos.set(st.x, st.y, st.z);
+        rp.vel.set(st.vx ?? 0, st.vy ?? 0, st.vz ?? 0);
+        rp.yawRad = st.yaw;
+        rp.flags = st.fl;
+        if ((st.fl & PlayerStateFlag.ON_SHIP) !== 0 && st.ship) {
+          rp.onShipUid = st.ship;
+          rp.shipLocalPos.set(st.lx ?? 0, st.ly ?? 0, st.lz ?? 0);
+          rp.shipLocalYaw = st.lyaw ?? 0;
+        } else {
+          rp.onShipUid = "";
+        }
+        if (st.pvp !== undefined) rp.pvp = Boolean(st.pvp);
+        rp.mesh.visible = (st.fl & PlayerStateFlag.DEAD) === 0;
       },
-      onClientInput: (peerId, pkt) => {
+      onRemotePublicStatus: (peerId, st) => {
+        if (!this.started || peerId === this.network.myPeerId) return;
         let rp = this.remotePeers.get(peerId);
         if (!rp) {
           rp = this.createRemotePeerVisual(peerId, this.network.getPeerName(peerId));
         }
-        rp.targetPos.set(pkt.pos.x, pkt.pos.y, pkt.pos.z);
-        rp.yawRad = pkt.yawRad;
-        rp.pvp = Boolean(pkt.flags & PLAYER_FLAG.PVP);
-      },
-      onSnapshot: (snap) => {
-        this.worldTime = snap.worldTime;
-        for (const p of snap.players) {
-          if (p.peerId === this.network.myPeerId) continue;
-          let rp = this.remotePeers.get(p.peerId);
-          if (!rp) rp = this.createRemotePeerVisual(p.peerId, this.network.getPeerName(p.peerId));
-          rp.targetPos.set(p.posX, p.posY, p.posZ);
-          rp.yawRad = p.yawRad;
-          rp.hp = p.hp;
-          rp.pvp = Boolean(p.flags & PLAYER_FLAG.PVP);
-        }
-      },
-      onBuildMutate: (_from, ev) => {
-        if (ev.action === 0) {
-          if (!this.building.buildings.has(ev.zdoId) && !this.building.ships.has(ev.zdoId)) {
-            this.building.placePiece(
-              ev.pieceTypeId,
-              { x: ev.posX, y: ev.posY, z: ev.posZ },
-              ev.rotStep,
-              ev.zdoId
-            );
+        rp.hp = st.hp;
+        rp.maxHp = Math.max(1, st.mhp);
+        rp.pvp = st.pvp;
+        rp.flags = (rp.flags & ~PERSISTENT_POSTURE_MASK) | (st.pfl & PERSISTENT_POSTURE_MASK);
+        rp.bubbleMesh.visible = (st.bf & VisualBuffFlag.BUBBLE_SHIELD) !== 0;
+
+        const eqSig = st.eq.join("|");
+        if (eqSig !== rp.lastEquipSig) {
+          rp.lastEquipSig = eqSig;
+          const [wId, sId, hId] = st.eq;
+          const wDef = wId ? ITEMS[wId] : null;
+          if (wDef?.weapon?.isBow) {
+            void rp.rig.equipSocket("rightHand", "");
+            void rp.rig.equipSocket("leftHand", getGearGlbPath(wId) || "");
+          } else {
+            void rp.rig.equipSocket("rightHand", getGearGlbPath(wId) || "");
+            void rp.rig.equipSocket("leftHand", getGearGlbPath(sId) || "");
           }
-        } else if (ev.action === 1) {
-          this.building.removePiece(ev.zdoId);
-        }
-        if (this.network.role === "host") {
-          this.network.broadcastBuildMutate(ev);
+          void rp.rig.equipSocket("head", getGearGlbPath(hId) || "");
         }
       },
-      onContainerTx: (_from, ev) => {
-        const chest = this.building.chests.get(ev.chestZdoId);
-        if (!chest) return;
-        const item = Array.from(Object.values(ITEMS)).find((i) => i.numId === ev.itemId);
-        if (!item) return;
-        InventoryAndCrafting.applyContainerTransaction(
-          chest,
-          ev.revision,
-          ev.slotIndex,
-          item.id,
-          ev.stackDelta
-        );
+      onRemotePlayerAction: (peerId, actionId) => {
+        const rp = this.remotePeers.get(peerId);
+        if (!rp) return;
+        const clipMap: Record<number, string> = {
+          [PlayerActionId.ATTACK_1]: "Attack_1",
+          [PlayerActionId.ATTACK_2]: "Attack_2",
+          [PlayerActionId.ATTACK_3]: "Attack_3",
+          [PlayerActionId.ATTACK_HEAVY]: "Attack_Heavy",
+          [PlayerActionId.BOW_SHOOT]: "Bow_Shoot",
+          [PlayerActionId.CAST_MAGIC]: "Cast_Magic",
+          [PlayerActionId.DODGE_ROLL]: "Dodge_Roll",
+          [PlayerActionId.PARRY_SUCCESS]: "Block_Hold",
+          [PlayerActionId.HIT_FRONT]: "Hit_Front",
+          [PlayerActionId.HIT_BACK]: "Hit_Back",
+          [PlayerActionId.HIT_STAGGER]: "Hit_Stagger",
+        };
+        const clip = clipMap[actionId];
+        if (clip) rp.rig.playOneShot(clip);
       },
-      onZoneDelta: (_from, payload) => {
-        if (payload && typeof payload === "object" && "buildings" in payload) {
-          this.applyWorldDelta(payload as WorldDeltaSaveData);
+      onEnemySnapshot: (enemies, isFullSync) => {
+        if (!this.started || this.network.isWorldAuthority()) return;
+        this.creatures.applyNetworkSnapshot(enemies, isFullSync);
+      },
+      onEnemyDamageRequested: (_senderId, netId, dmg) => {
+        if (!this.started || !this.network.isWorldAuthority()) return;
+        const c = this.creatures.creatures.get(netId);
+        if (c) {
+          const amt = Math.min(400, Math.max(1, Number(dmg.amt || 10)));
+          c.hp -= amt;
+          if (c.hp <= 0) this.creatures.removeCreature(netId);
         }
       },
-      onShadowCheckpoint: (checkpoint) => {
-        if (checkpoint && typeof checkpoint === "object" && "buildings" in checkpoint) {
-          this.applyWorldDelta(checkpoint as WorldDeltaSaveData);
+      onWorldClockSynced: (clockData) => {
+        const total = Number(clockData.total_world_seconds);
+        if (Number.isFinite(total) && total >= 0) {
+          this.worldTime = total;
         }
       },
-      getShadowCheckpoint: () => this.captureWorldDelta(),
-      onMigrationState: (migrating, newHostId) => {
-        this.hud.setMigrationBanner(migrating);
-        if (!migrating && newHostId !== undefined) {
-          this.hud.addToast(`Host migrated to Viking ${newHostId}`);
-        }
+      onHostDisconnected: () => {
+        this.hud.addToast("Host disconnected from room");
       },
     });
   }
 
-  private createRemotePeerVisual(peerId: number, name = `Viking ${peerId}`): RemotePeerVisual {
+  private applyGodotBuildingDelta(payload: Record<string, unknown>): void {
+    const pieceId = String(payload.piece_id || "");
+    const def = BUILD_PIECE_BY_ID.get(pieceId);
+    const posArr = payload.pos as number[] | undefined;
+    if (!def || !Array.isArray(posArr) || posArr.length !== 3) return;
+    const uid = String(payload.uid || "");
+    for (const existing of this.building.buildings.values()) {
+      if (uid && existing.uid === uid) return;
+    }
+    const rotY = Number(payload.rot_y || 0);
+    const rotStep = ((Math.round((rotY * 8) / Math.PI) % 16) + 16) % 16;
+    const placed = this.building.placePiece(
+      def.pieceTypeId,
+      { x: Number(posArr[0]), y: Number(posArr[1]) + def.size[1] * 0.5, z: Number(posArr[2]) },
+      rotStep
+    );
+    if (placed && uid) {
+      const ref = this.building.buildings.get(placed.zdoId);
+      if (ref) {
+        ref.uid = uid;
+        if (payload.door_open) this.building.toggleDoor(placed.zdoId, true);
+      }
+    }
+  }
+
+  private buildWorldClockDict(): Record<string, unknown> {
+    const dayNumber = Math.floor(this.worldTime / this.dayLengthSec) + 1;
+    const timeOfDay = (this.worldTime % this.dayLengthSec) / this.dayLengthSec;
+    return {
+      day_number: gdInt(dayNumber),
+      time_of_day: gdFloat(timeOfDay),
+      total_world_seconds: gdFloat(this.worldTime),
+      weather: gdInt(0),
+      wind_x: gdFloat(Math.sin(this.windAngleRad)),
+      wind_y: gdFloat(Math.cos(this.windAngleRad)),
+      wind_strength: gdFloat(0.55),
+    };
+  }
+
+  private buildHostEntitySnapshots(): {
+    enemies: GodotEnemySnapshot[];
+    ships: GodotShipSnapshot[];
+  } {
+    const enemies: GodotEnemySnapshot[] = [];
+    for (const c of this.creatures.creatures.values()) {
+      enemies.push({
+        id: c.netId,
+        arch: c.def.id,
+        stars: c.stars,
+        x: c.pos.x,
+        y: c.pos.y,
+        z: c.pos.z,
+        yaw: c.yawRad,
+        hp: c.hp,
+        mhp: c.maxHp,
+        st: c.state,
+      });
+    }
+    if (this.bossSystem.activeBoss) {
+      const b = this.bossSystem.activeBoss;
+      enemies.push({
+        id: b.netId,
+        arch: b.def.godotId,
+        boss: b.def.godotId,
+        stars: 0,
+        x: b.pos.x,
+        y: b.pos.y,
+        z: b.pos.z,
+        yaw: b.yawRad,
+        hp: b.hp,
+        mhp: b.maxHp,
+        st: 2,
+      });
+    }
+    const ships: GodotShipSnapshot[] = [];
+    for (const s of this.building.ships.values()) {
+      const t = s.body.translation();
+      ships.push({
+        uid: `ship_${s.zdoId}`,
+        type: s.kind,
+        x: t.x,
+        y: t.y,
+        z: t.z,
+        yaw: 0,
+        hp: s.controller.config.maxHp,
+        mhp: s.controller.config.maxHp,
+        thr: s.controller.sailState,
+        rud: s.controller.rudderInput,
+        pilot: this.player.activeShip === s ? this.network.myPeerId : 0,
+      });
+    }
+    return { enemies, ships };
+  }
+
+  private createRemotePeerVisual(peerId: number, name = `Viking_${peerId}`): RemotePeerVisual {
     const grp = new THREE.Group();
-    const capePalette = [0x2a6fb8, 0xb83b2a, 0x2f8f54, 0x8f4bb8, 0xc98b24, 0x2499a8];
+    const fallback = new THREE.Group();
+    const capePalette = [0xae3833, 0x387ac7, 0x3d9e57, 0xd68f2e, 0x8f47b8, 0x2ea3a8];
     const capeColor = capePalette[peerId % capePalette.length];
 
     const bodyMat = new THREE.MeshStandardMaterial({ color: 0x5c422c, roughness: 0.85 });
     const skinMat = new THREE.MeshStandardMaterial({ color: 0xe3b896, roughness: 0.8 });
-    const helmMat = new THREE.MeshStandardMaterial({ color: 0x87909c, metalness: 0.65, roughness: 0.35 });
     const capeMat = new THREE.MeshStandardMaterial({ color: capeColor, roughness: 0.85 });
 
-    // Torso
     const torso = new THREE.Mesh(new THREE.BoxGeometry(0.64, 0.78, 0.38), bodyMat);
     torso.position.y = 1.08;
     torso.castShadow = true;
-    grp.add(torso);
+    fallback.add(torso);
 
-    // Distinct colored Viking cape
     const cape = new THREE.Mesh(new THREE.BoxGeometry(0.58, 0.92, 0.08), capeMat);
-    cape.position.set(0, 1.02, -0.24);
-    cape.castShadow = true;
-    grp.add(cape);
+    cape.position.set(0, 1.02, 0.24);
+    fallback.add(cape);
 
-    // Head & Norse helmet with horns
     const head = new THREE.Mesh(new THREE.BoxGeometry(0.38, 0.38, 0.38), skinMat);
     head.position.y = 1.68;
-    head.castShadow = true;
-    grp.add(head);
+    fallback.add(head);
+    grp.add(fallback);
 
-    const helm = new THREE.Mesh(new THREE.CylinderGeometry(0.24, 0.25, 0.2, 8), helmMat);
-    helm.position.y = 1.84;
-    grp.add(helm);
+    const rig = new AnimatedCharacterRig("./assets/models/characters/viking.glb", fallback, {
+      tintHex: capeColor,
+    });
+    grp.add(rig.root);
 
-    const hornGeo = new THREE.ConeGeometry(0.06, 0.28, 5);
-    const hornMat = new THREE.MeshStandardMaterial({ color: 0xe6dec8 });
-    const leftHorn = new THREE.Mesh(hornGeo, hornMat);
-    leftHorn.position.set(-0.26, 1.94, 0);
-    leftHorn.rotation.z = 0.65;
-    grp.add(leftHorn);
-
-    const rightHorn = new THREE.Mesh(hornGeo, hornMat);
-    rightHorn.position.set(0.26, 1.94, 0);
-    rightHorn.rotation.z = -0.65;
-    grp.add(rightHorn);
-
-    // Limbs & Axe
-    const armGeo = new THREE.BoxGeometry(0.18, 0.64, 0.18);
-    const leftArm = new THREE.Mesh(armGeo, bodyMat);
-    leftArm.position.set(-0.42, 1.05, 0);
-    leftArm.castShadow = true;
-    grp.add(leftArm);
-
-    const rightArm = new THREE.Mesh(armGeo, bodyMat);
-    rightArm.position.set(0.42, 1.05, 0);
-    rightArm.castShadow = true;
-    grp.add(rightArm);
-
-    const axe = new THREE.Mesh(
-      new THREE.BoxGeometry(0.08, 0.72, 0.16),
-      new THREE.MeshStandardMaterial({ color: 0xaab4bf, metalness: 0.7, roughness: 0.3 })
+    const bubbleMesh = new THREE.Mesh(
+      new THREE.SphereGeometry(1.1, 14, 10),
+      new THREE.MeshBasicMaterial({ color: 0xf2408c, transparent: true, opacity: 0.25, wireframe: true })
     );
-    axe.position.set(0.42, 0.9, 0.35);
-    axe.rotation.x = Math.PI * 0.35;
-    grp.add(axe);
+    bubbleMesh.position.y = 1.05;
+    bubbleMesh.visible = false;
+    grp.add(bubbleMesh);
 
-    const legGeo = new THREE.BoxGeometry(0.22, 0.68, 0.22);
-    const legMat = new THREE.MeshStandardMaterial({ color: 0x3b2c20, roughness: 0.9 });
-    const leftLeg = new THREE.Mesh(legGeo, legMat);
-    leftLeg.position.set(-0.17, 0.34, 0);
-    leftLeg.castShadow = true;
-    grp.add(leftLeg);
-
-    const rightLeg = new THREE.Mesh(legGeo, legMat);
-    rightLeg.position.set(0.17, 0.34, 0);
-    rightLeg.castShadow = true;
-    grp.add(rightLeg);
-
-    const ang = peerId * 1.1;
-    const rad = peerId === 0 ? 0 : 2.8;
+    const ang = (peerId - 1) * 1.1;
+    const rad = peerId <= 1 ? 0 : 2.8;
     const initX = Math.cos(ang) * rad;
     const initZ = 4 + Math.sin(ang) * rad;
-    const initY = this.streamer
-      ? this.streamer.sampler.sampleBiomeAndHeight(initX, initZ)[0] + 0.5
-      : 8;
+    const initY = this.streamer ? this.streamer.sampler.sampleHeightOnly(initX, initZ) + 0.2 : 6;
 
     grp.position.set(initX, initY, initZ);
     this.gameRenderer.scene.add(grp);
@@ -685,11 +872,20 @@ class ValheimGameApp {
       peerId,
       name,
       mesh: grp,
+      rig,
+      bubbleMesh,
       targetPos: new THREE.Vector3(initX, initY, initZ),
       pos: new THREE.Vector3(initX, initY, initZ),
+      vel: new THREE.Vector3(),
       yawRad: 0,
       hp: 25,
+      maxHp: 25,
       pvp: false,
+      flags: PlayerStateFlag.GROUNDED,
+      onShipUid: "",
+      shipLocalPos: new THREE.Vector3(),
+      shipLocalYaw: 0,
+      lastEquipSig: "",
     };
     this.remotePeers.set(peerId, rp);
     return rp;
@@ -772,7 +968,7 @@ class ValheimGameApp {
         this.hud.setModal("map", this.player, undefined, this.streamer.sampler);
       }
     }
-    if (this.input.consumePressed("KeyP")) {
+    if (this.input.consumePressed("KeyP") || this.input.consumePressed("KeyO")) {
       if (this.hud.activeModal === "players") this.hud.setModal("none");
       else if (this.hud.activeModal === "none") {
         this.hud.setModal(
@@ -787,6 +983,9 @@ class ValheimGameApp {
           this.worldSeedStr
         );
       }
+    }
+    if (this.input.consumePressed("KeyJ") && this.hud.activeModal === "none") {
+      this.hud.toggleTaskTracker();
     }
     if (
       (this.input.consumePressed("KeyT") || this.input.consumePressed("Enter")) &&
@@ -918,6 +1117,8 @@ class ValheimGameApp {
       this.player.stamina -= 15;
       this.player.dodgeTimer = 0.55;
       this.player.iFramesTimer = 0.35;
+      this.player.playActionAnim("Dodge_Roll");
+      this.network.broadcastPlayerAction(PlayerActionId.DODGE_ROLL);
       const fwd = this.cameraRig.getForwardVectorXZ();
       this.charPhysics.teleport(
         this.charPhysics.currPos.x + fwd.x * 2.2,
@@ -928,7 +1129,9 @@ class ValheimGameApp {
     }
 
     const pos = this.charPhysics.currPos;
-    const [curGroundY, curBiome] = this.streamer.sampler.sampleBiomeAndHeight(pos.x, pos.z);
+    this.streamer.sampler.sampleBiomeAndHeightInto(pos.x, pos.z, this.playerSampleBuf);
+    const curGroundY = this.playerSampleBuf[0];
+    const curBiome = this.playerSampleBuf[1];
     const moveSpeedBase = sneaking ? 3.0 : sprinting ? 8.2 : 5.2;
     const speedMult =
       this.stats.getStat("moveSpeedMult") *
@@ -955,24 +1158,35 @@ class ValheimGameApp {
     this.building.updateGhostVisual(isHammer && this.hud.activeModal === "none", preview);
 
     if (this.hud.activeModal === "none") {
-      const primaryClick =
-        this.input.consumeMousePressed(0) || this.input.consumePressed("KeyJ");
+      const primaryClick = this.input.consumeMousePressed(0);
       const secondaryClick = this.input.consumeMousePressed(1);
 
       if (primaryClick) {
         if (isHammer && preview) {
           this.tryPlaceBuildingPiece(preview);
         } else {
+          const wDef = this.inventory.equippedWeaponId ? ITEMS[this.inventory.equippedWeaponId]?.weapon : null;
+          if (wDef?.isBow || wDef?.isCrossbow) {
+            this.player.playActionAnim("Bow_Shoot");
+            this.network.broadcastPlayerAction(PlayerActionId.BOW_SHOOT);
+          } else if (wDef?.isStaff) {
+            this.player.playActionAnim("Cast_Magic");
+            this.network.broadcastPlayerAction(PlayerActionId.CAST_MAGIC);
+          } else {
+            this.comboStep = (this.comboStep % 3) + 1;
+            this.player.playActionAnim(`Attack_${this.comboStep}`);
+            this.network.broadcastPlayerAction(this.comboStep as PlayerActionId);
+          }
           this.combat.performPrimaryOrSecondaryAttack(
             this.player,
             pos,
             fwdXZ,
-            false,
-            (zdoId, vx, vy, vz, rCm) =>
-              this.network.broadcastOreCarve({ zdoId, vx, vy, vz, radiusCm: rCm })
+            false
           );
         }
       } else if (secondaryClick) {
+        this.player.playActionAnim("Attack_Heavy");
+        this.network.broadcastPlayerAction(PlayerActionId.ATTACK_HEAVY);
         this.combat.performPrimaryOrSecondaryAttack(this.player, pos, fwdXZ, true);
       }
 
@@ -981,10 +1195,17 @@ class ValheimGameApp {
       }
     }
 
-    // Interact [E] Check
-    const prompt = this.computeContextPrompt(pos);
+    // Interact [E] Check (throttled to 10Hz to avoid 60Hz world scanning allocations)
+    this.promptAccum += realDt;
+    if (this.promptAccum >= 0.1) {
+      this.promptAccum %= 0.1;
+      this.cachedPrompt = this.computeContextPrompt(pos);
+    }
+    const prompt = this.cachedPrompt;
     if (this.hud.activeModal === "none" && this.input.consumePressed("KeyE")) {
       this.handleInteract(pos);
+      this.cachedPrompt = this.computeContextPrompt(pos);
+      this.promptAccum = 0;
     }
 
     // Fixed 60Hz Rapier Physics Step
@@ -1084,9 +1305,17 @@ class ValheimGameApp {
         this.firePositionsBuf.push({ x: b.pos.x, z: b.pos.z });
       }
     }
-    this.creatures.step(simDt, pos, sneaking, this.firePositionsBuf, isNight, (c, dmg) => {
-      this.combat.resolveIncomingAttack(this.player, dmg, c, c.pos);
-    });
+    this.creatures.step(
+      simDt,
+      pos,
+      sneaking,
+      this.firePositionsBuf,
+      isNight,
+      (c, dmg) => {
+        this.combat.resolveIncomingAttack(this.player, dmg, c, c.pos);
+      },
+      this.network.isWorldAuthority()
+    );
     this.bossSystem.stepBoss(simDt, pos, (boss, dmg) => {
       this.combat.resolveIncomingAttack(this.player, dmg, undefined, boss.pos);
     });
@@ -1094,7 +1323,12 @@ class ValheimGameApp {
 
     // Interpolated render transforms
     const interpPos = this.charPhysics.getInterpolatedFeetPos(this.physicsWorld.alpha);
-    this.player.updateVisualRig(realDt, interpPos, Math.hypot(this.charPhysics.velocity.x, this.charPhysics.velocity.z));
+    this.player.updateVisualRig(
+      realDt,
+      interpPos,
+      Math.hypot(this.charPhysics.velocity.x, this.charPhysics.velocity.z),
+      { swimming: this.charPhysics.swimming, sprinting, sneaking }
+    );
     this.building.syncVisuals();
 
     // Footstep SFX
@@ -1106,11 +1340,19 @@ class ValheimGameApp {
       }
     }
 
-    // Remote WebRTC peer visual interpolation
+    // Remote WebRTC peer visual interpolation + 3-tier GLB animations
     for (const rp of this.remotePeers.values()) {
       rp.pos.lerp(rp.targetPos, 1 - Math.exp(-15 * realDt));
       rp.mesh.position.copy(rp.pos);
       rp.mesh.rotation.y = rp.yawRad;
+      const spd = Math.hypot(rp.vel.x, rp.vel.z);
+      rp.rig.update(realDt, spd, {
+        swimming: (rp.flags & PlayerStateFlag.SWIMMING) !== 0,
+        sprinting: (rp.flags & PlayerStateFlag.SPRINTING) !== 0,
+        sneaking: (rp.flags & PlayerStateFlag.CROUCHING) !== 0,
+        blocking: (rp.flags & PlayerStateFlag.BLOCKING) !== 0,
+        bowAiming: (rp.flags & PlayerStateFlag.BOW_DRAWN) !== 0,
+      });
     }
 
     // Stream Terrain & Update Atmosphere
@@ -1131,27 +1373,76 @@ class ValheimGameApp {
       Boolean(this.player.activeShip)
     );
 
-    // WebRTC 20Hz sync
-    let flags = 0;
-    if (sprinting) flags |= PLAYER_FLAG.SPRINT;
-    if (sneaking) flags |= PLAYER_FLAG.CROUCH;
-    if (this.player.blocking) flags |= PLAYER_FLAG.BLOCK;
-    if (this.charPhysics.swimming) flags |= PLAYER_FLAG.SWIM;
-    if (this.player.status.pvpEnabled) flags |= PLAYER_FLAG.PVP;
-    if (this.player.activeShip) flags |= PLAYER_FLAG.ON_SHIP;
+    // Godot V2 Wire-Compatible WebRTC 20Hz sync
+    let stateFlags = PlayerStateFlag.NONE;
+    if (this.charPhysics.grounded) stateFlags |= PlayerStateFlag.GROUNDED;
+    if (sprinting) stateFlags |= PlayerStateFlag.SPRINTING;
+    if (sneaking) stateFlags |= PlayerStateFlag.CROUCHING;
+    if (this.player.blocking) stateFlags |= PlayerStateFlag.BLOCKING;
+    if (this.charPhysics.swimming) stateFlags |= PlayerStateFlag.SWIMMING;
+    if (this.player.activeShip) stateFlags |= PlayerStateFlag.ON_SHIP;
+    if (this.player.hp <= 0) stateFlags |= PlayerStateFlag.DEAD;
+
+    let visualBuffs = VisualBuffFlag.NONE;
+    if (this.player.magicShieldHp > 0) visualBuffs |= VisualBuffFlag.BUBBLE_SHIELD;
+    if (this.player.forsakenPowerActiveSec > 0) visualBuffs |= VisualBuffFlag.FORSAKEN_ACTIVE;
+    if (this.player.status.freezing) visualBuffs |= VisualBuffFlag.FROSTED;
 
     this.network.step(
       realDt,
-      this.worldTime,
+      this.buildWorldClockDict(),
       () => ({
-        pos: this.charPhysics.currPos,
-        vel: this.charPhysics.velocity,
-        yawRad: this.player.yawRad,
-        flags,
-        animState: this.player.swingAnimTimer > 0 ? AnimState.Swing1 : Math.hypot(wishDirX, wishDirZ) > 0.1 ? AnimState.Run : AnimState.Idle,
+        state: {
+          x: this.charPhysics.currPos.x,
+          y: this.charPhysics.currPos.y,
+          z: this.charPhysics.currPos.z,
+          vx: this.charPhysics.velocity.x,
+          vy: this.charPhysics.velocity.y,
+          vz: this.charPhysics.velocity.z,
+          yaw: this.player.yawRad,
+          fl: stateFlags,
+          zx: Math.floor(this.charPhysics.currPos.x / ZONE_SIZE),
+          zy: Math.floor(this.charPhysics.currPos.z / ZONE_SIZE),
+          ...(this.player.activeShip
+            ? { ship: `ship_${this.player.activeShip.zdoId}`, lx: 0, ly: 0.8, lz: 0, lyaw: 0 }
+            : {}),
+        },
+        publicStatus: {
+          hp: Math.round(this.player.hp),
+          mhp: Math.round(this.stats.getStat("maxHp")),
+          eq: [
+            this.inventory.equippedWeaponId || "",
+            this.inventory.equippedShieldId || "",
+            this.inventory.equippedHeadId || "",
+          ],
+          st: 0,
+          pvp: this.player.status.pvpEnabled,
+          bf: visualBuffs,
+          pfl: stateFlags & PERSISTENT_POSTURE_MASK,
+        },
       }),
-      () => this.buildHostSnapshotPayload()
+      () => this.buildHostEntitySnapshots()
     );
+
+    // Evaluate 45-task Viking Saga progression (2Hz)
+    this.sagaEvalAccum += realDt;
+    if (this.sagaEvalAccum >= 0.5) {
+      this.sagaEvalAccum = 0;
+      const defeatedIds = new Set([...this.bossSystem.defeatedBosses].map((i) => FORSAKEN_BOSSES[i]?.godotId || ""));
+      const hungIds = new Set([...this.bossSystem.hungBosses].map((i) => FORSAKEN_BOSSES[i]?.godotId || ""));
+      const newlyDone = this.saga.evaluate({
+        countItem: (id) => this.inventory.countItem(id),
+        foodCount: this.player.foods.length,
+        rested: this.player.status.restedSec > 0,
+        defeatedBossIds: defeatedIds,
+        hungBossIds: hungIds,
+        discoveredAltarCount: this.bossSystem.discoveredBossAltars.size,
+      });
+      for (const t of newlyDone) {
+        this.hud.addToast(`Saga Complete: ${t.title}!`);
+      }
+      this.hud.updateTaskTracker(this.saga.getActiveTasks(3), this.saga.completedIds.size, SAGA_TASKS.length);
+    }
 
     // Autosave throttled every 60s when not fighting a boss (skip redundant serialization if unchanged)
     this.saveManager.tickAutosave(
@@ -1220,16 +1511,13 @@ class ValheimGameApp {
     );
     if (res) {
       this.lastBuildPos = { ...preview.pos };
+      this.saga.recordEvent("piece_placed", piece.id);
       this.audio.playSfx("build", preview.pos);
-      this.network.broadcastBuildMutate({
-        action: 0,
-        zdoId: res.zdoId,
-        pieceTypeId: piece.pieceTypeId,
-        posX: preview.pos.x,
-        posY: preview.pos.y,
-        posZ: preview.pos.z,
-        rotStep: this.building.rotStep,
-        stability: res.stability,
+      this.network.broadcastWorldDelta("place_building", {
+        uid: `b_${res.zdoId}`,
+        piece_id: piece.godotId || piece.id,
+        pos: [gdFloat(preview.pos.x), gdFloat(preview.pos.y - piece.size[1] * 0.5), gdFloat(preview.pos.z)],
+        rot_y: gdFloat((this.building.rotStep * Math.PI) / 8),
       });
     }
   }
@@ -1245,67 +1533,87 @@ class ValheimGameApp {
       }
     }
     if (bestId === -1) return;
+    const targetRef = this.building.buildings.get(bestId);
+    const removedUid = targetRef?.uid || `b_${bestId}`;
     const removed = this.building.removePiece(bestId);
     if (removed) {
       for (const [itemId, qty] of Object.entries(removed.cost)) {
         this.inventory.addItem(itemId, qty);
       }
       this.audio.playSfx("build", pos);
-      this.network.broadcastBuildMutate({
-        action: 1,
-        zdoId: bestId,
-        pieceTypeId: removed.pieceTypeId,
-        posX: pos.x,
-        posY: pos.y,
-        posZ: pos.z,
-        rotStep: 0,
-        stability: 0,
-      });
+      this.network.broadcastWorldDelta("remove_building", { uid: removedUid });
     }
   }
 
   private computeContextPrompt(pos: { x: number; y: number; z: number }): string | null {
     if (this.player.activeShip) return "[E] Disembark Ship";
 
-    for (const g of this.player.gravestones) {
-      if (Math.hypot(g.pos.x - pos.x, g.pos.z - pos.z) <= 3.2) {
+    for (let i = 0; i < this.player.gravestones.length; i++) {
+      const g = this.player.gravestones[i];
+      const dx = g.pos.x - pos.x;
+      const dz = g.pos.z - pos.z;
+      if (dx * dx + dz * dz <= 10.24) {
         return "[E] Recover Gravestone";
       }
     }
     for (const ship of this.building.ships.values()) {
       const st = ship.body.translation();
-      if (Math.hypot(st.x - pos.x, st.z - pos.z) <= 4.5) {
+      const dx = st.x - pos.x;
+      const dz = st.z - pos.z;
+      if (dx * dx + dz * dz <= 20.25) {
         return `[E] Take Helm (${ship.controller.config.name})`;
       }
     }
-    for (const chunk of this.streamer.getAllDetailChunks()) {
-      for (const p of chunk.pickups) {
-        if (!p.collected && Math.hypot(p.data.x - pos.x, p.data.z - pos.z) <= 2.6) {
-          return `[E] Pick ${ITEMS[p.data.item]?.name || p.data.item}`;
+    const czX = Math.floor(pos.x / ZONE_SIZE);
+    const czZ = Math.floor(pos.z / ZONE_SIZE);
+    for (let dz = -1; dz <= 1; dz++) {
+      for (let dx = -1; dx <= 1; dx++) {
+        const chunk = this.streamer.getDetailChunk(`${czX + dx},${czZ + dz}`);
+        if (!chunk) continue;
+        for (let i = 0; i < chunk.pickups.length; i++) {
+          const p = chunk.pickups[i];
+          if (p.collected) continue;
+          const px = p.data.x - pos.x;
+          const pz = p.data.z - pos.z;
+          if (px * px + pz * pz <= 6.76) {
+            return `[E] Pick ${ITEMS[p.data.item]?.name || p.data.item}`;
+          }
         }
-      }
-      for (const v of chunk.vegvisirs) {
-        if (Math.hypot(v.data.x - pos.x, v.data.z - pos.z) <= 3.2) {
-          const boss = FORSAKEN_BOSSES[v.data.targetBossIndex];
-          return `[E] Read Vegvisir (${boss.name})`;
+        for (let i = 0; i < chunk.vegvisirs.length; i++) {
+          const v = chunk.vegvisirs[i];
+          const vx = v.data.x - pos.x;
+          const vz = v.data.z - pos.z;
+          if (vx * vx + vz * vz <= 10.24) {
+            const boss = FORSAKEN_BOSSES[v.data.targetBossIndex];
+            return `[E] Read Vegvisir (${boss.name})`;
+          }
         }
-      }
-      for (const a of chunk.altars) {
-        if (Math.hypot(a.data.x - pos.x, a.data.z - pos.z) <= 4.5) {
-          const boss = FORSAKEN_BOSSES[a.data.bossIndex];
-          return `[E] Summon ${boss.name} (${boss.offeringCount}x ${ITEMS[boss.offeringItem]?.name})`;
+        for (let i = 0; i < chunk.altars.length; i++) {
+          const a = chunk.altars[i];
+          const ax = a.data.x - pos.x;
+          const az = a.data.z - pos.z;
+          if (ax * ax + az * az <= 20.25) {
+            const boss = FORSAKEN_BOSSES[a.data.bossIndex];
+            return `[E] Summon ${boss.name} (${boss.offeringCount}x ${ITEMS[boss.offeringItem]?.name})`;
+          }
         }
       }
     }
     for (const b of this.building.buildings.values()) {
-      if (Math.hypot(b.pos.x - pos.x, b.pos.y - pos.y, b.pos.z - pos.z) <= 3.0) {
+      const bx = b.pos.x - pos.x;
+      const by = b.pos.y - pos.y;
+      const bz = b.pos.z - pos.z;
+      if (bx * bx + by * by + bz * bz <= 9.0) {
         const def = BUILD_PIECE_BY_TYPE_ID.get(b.pieceTypeId);
+        if (def?.isDoor) return `[E] ${b.doorOpen ? "Close" : "Open"} ${def.name}`;
+        if (def?.isProcessor) return `[E] Use ${def.name}`;
+        if (def?.isBeehive) return "[E] Check Beehive";
         if (def?.isChest) return "[E] Open Chest";
         if (def?.isBed) return "[E] Claim Bed & Sleep";
         if (def?.isPortal) return `[E] Step Through Portal (${b.portalTag || "HOME"})`;
       }
     }
-    if (Math.hypot(pos.x, pos.z) <= 13) {
+    if (pos.x * pos.x + pos.z * pos.z <= 169) {
       for (const boss of FORSAKEN_BOSSES) {
         if (
           this.inventory.countItem(boss.trophyItem) > 0 ||
@@ -1389,6 +1697,22 @@ class ValheimGameApp {
     for (const b of this.building.buildings.values()) {
       if (Math.hypot(b.pos.x - pos.x, b.pos.y - pos.y, b.pos.z - pos.z) <= 3.0) {
         const def = BUILD_PIECE_BY_TYPE_ID.get(b.pieceTypeId);
+        if (def?.isDoor) {
+          const isOpen = this.building.toggleDoor(b.zdoId);
+          if (isOpen !== null) {
+            this.audio.playSfx("build", b.pos);
+            this.network.broadcastWorldDelta("toggle_door", { uid: b.uid || `b_${b.zdoId}`, open: isOpen });
+          }
+          return;
+        }
+        if (def?.isProcessor || def?.isBeehive) {
+          const msg = this.building.interactProcessorOrBeehive(b.zdoId, this.inventory, this.worldTime);
+          if (msg) {
+            this.audio.playSfx("ui");
+            this.hud.addToast(msg);
+          }
+          return;
+        }
         if (def?.isChest) {
           const chest = this.building.chests.get(b.zdoId);
           if (chest) this.hud.setModal("chest", this.player, undefined, undefined, undefined, undefined, chest);
@@ -1439,76 +1763,6 @@ class ValheimGameApp {
         }
       }
     }
-  }
-
-  private buildHostSnapshotPayload(): {
-    players: SnapshotPlayerRecord[];
-    entities: SnapshotEntityRecord[];
-  } {
-    const pos = this.charPhysics.currPos;
-    const vel = this.charPhysics.velocity;
-    const players: SnapshotPlayerRecord[] = [
-      {
-        peerId: this.network.myPeerId,
-        posX: pos.x,
-        posY: pos.y,
-        posZ: pos.z,
-        velX: vel.x,
-        velY: vel.y,
-        velZ: vel.z,
-        yawRad: this.player.yawRad,
-        hp: this.player.hp,
-        flags: this.player.status.pvpEnabled ? PLAYER_FLAG.PVP : 0,
-        animState: this.player.swingAnimTimer > 0 ? AnimState.Swing1 : AnimState.Idle,
-        equippedId: this.inventory.equippedWeaponId
-          ? ITEMS[this.inventory.equippedWeaponId]?.numId || 0
-          : 0,
-      },
-    ];
-    for (const rp of this.remotePeers.values()) {
-      players.push({
-        peerId: rp.peerId,
-        posX: rp.pos.x,
-        posY: rp.pos.y,
-        posZ: rp.pos.z,
-        velX: 0,
-        velY: 0,
-        velZ: 0,
-        yawRad: rp.yawRad,
-        hp: rp.hp,
-        flags: rp.pvp ? PLAYER_FLAG.PVP : 0,
-        animState: AnimState.Idle,
-        equippedId: 0,
-      });
-    }
-
-    const entities: SnapshotEntityRecord[] = [];
-    for (const c of this.creatures.creatures.values()) {
-      entities.push({
-        netId: c.netId,
-        typeId: c.def.typeId,
-        posX: c.pos.x,
-        posY: c.pos.y,
-        posZ: c.pos.z,
-        yawRad: c.yawRad,
-        hp: c.hp,
-        state: c.state,
-      });
-    }
-    for (const s of this.building.ships.values()) {
-      const t = s.body.translation();
-      entities.push({
-        netId: s.zdoId,
-        typeId: 40,
-        posX: t.x,
-        posY: t.y,
-        posZ: t.z,
-        yawRad: 0,
-        hp: s.controller.config.maxHp,
-        state: s.controller.sailState,
-      });
-    }
-    return { players, entities };
   }
 
   private captureWorldDelta(): WorldDeltaSaveData {
@@ -1647,6 +1901,16 @@ class ValheimGameApp {
   }
 
   private exposeTestApis(): void {
+    // threejs-scene-setup / threejs-gltf-loading / threejs-materials-lighting standard verification hooks
+    Object.assign(window, {
+      renderer: this.gameRenderer.renderer,
+      scene: this.gameRenderer.scene,
+    });
+    Object.defineProperty(window, "mixer", {
+      configurable: true,
+      get: () => this.player?.glbRig?.mixer ?? null,
+    });
+
     // web-game-playtest skill contract: window.render_game_to_text()
     (window as unknown as Record<string, unknown>).render_game_to_text = () => {
       if (!this.started) {

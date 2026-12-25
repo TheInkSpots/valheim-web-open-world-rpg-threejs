@@ -45,7 +45,7 @@ export interface SkillEntry {
 export class StatsAndSkills {
   public baseStats: Record<StatName, number> = {
     maxHp: 25,
-    maxStamina: 50,
+    maxStamina: 100,
     maxEitr: 0,
     armor: 0,
     carryWeight: 300,

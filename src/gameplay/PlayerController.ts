@@ -1,6 +1,7 @@
 // Viking Player State, 3-Slot Food System, Comfort/Status Effects, Gravestone Death, Articulated Mesh & Ship Helm
 import * as THREE from "three/webgpu";
-import { ITEMS, SkillId } from "../shared/gameData";
+import { ITEMS, SkillId, getGearGlbPath } from "../shared/gameData";
+import { AnimatedCharacterRig } from "../engine/AssetLibrary";
 import { StatsAndSkills } from "./StatsAndSkills";
 import { InventoryAndCrafting, InventorySlot } from "./InventoryAndCrafting";
 import { ActiveShipZdo, BuildingSystem } from "./BuildingSystem";
@@ -34,7 +35,7 @@ export interface StatusFlags {
 export class PlayerController {
   public name = "Viking";
   public hp = 25;
-  public stamina = 50;
+  public stamina = 100;
   public eitr = 0;
   public foods: ActiveFoodSlot[] = [];
 
@@ -72,8 +73,10 @@ export class PlayerController {
   private smokedDuration = 0;
   private freezeDamageAccum = 0;
 
-  // Articulated stylized Viking visual rig
+  // Articulated stylized Viking visual rig (real viking.glb + procedural fallback)
   public meshGroup = new THREE.Group();
+  public glbRig!: AnimatedCharacterRig;
+  private fallbackGroup = new THREE.Group();
   private rightArmPivot = new THREE.Group();
   private leftArmPivot = new THREE.Group();
   private leftLegPivot = new THREE.Group();
@@ -83,6 +86,7 @@ export class PlayerController {
   private capeMesh: THREE.Mesh;
   private bubbleMesh: THREE.Mesh;
   public magicShieldHp = 0;
+  private lastEquipSig = "";
 
   public onDeath: ((gravestone: GravestoneZdo) => void) | null = null;
   public onToast: ((msg: string) => void) | null = null;
@@ -101,64 +105,64 @@ export class PlayerController {
     const torso = new THREE.Mesh(new THREE.BoxGeometry(0.62, 0.78, 0.36), bodyMat);
     torso.position.y = 1.08;
     torso.castShadow = true;
-    this.meshGroup.add(torso);
+    this.fallbackGroup.add(torso);
 
     const head = new THREE.Mesh(new THREE.BoxGeometry(0.38, 0.38, 0.38), skinMat);
     head.position.y = 1.68;
     head.castShadow = true;
-    this.meshGroup.add(head);
+    this.fallbackGroup.add(head);
 
     const helm = new THREE.Mesh(new THREE.CylinderGeometry(0.24, 0.25, 0.2, 8), helmMat);
     helm.position.y = 1.84;
-    this.meshGroup.add(helm);
+    this.fallbackGroup.add(helm);
 
     // Viking helmet horns & Norse beard
     const hornGeo = new THREE.ConeGeometry(0.06, 0.28, 5);
     const leftHorn = new THREE.Mesh(hornGeo, new THREE.MeshStandardMaterial({ color: 0xe6dec8 }));
     leftHorn.position.set(-0.26, 1.94, 0);
     leftHorn.rotation.z = 0.65;
-    this.meshGroup.add(leftHorn);
+    this.fallbackGroup.add(leftHorn);
     const rightHorn = new THREE.Mesh(hornGeo, new THREE.MeshStandardMaterial({ color: 0xe6dec8 }));
     rightHorn.position.set(0.26, 1.94, 0);
     rightHorn.rotation.z = -0.65;
-    this.meshGroup.add(rightHorn);
+    this.fallbackGroup.add(rightHorn);
     const beard = new THREE.Mesh(
       new THREE.ConeGeometry(0.14, 0.28, 4),
       new THREE.MeshStandardMaterial({ color: 0x99532b, roughness: 0.9 })
     );
     beard.position.set(0, 1.48, -0.18);
     beard.rotation.x = Math.PI;
-    this.meshGroup.add(beard);
+    this.fallbackGroup.add(beard);
 
     this.capeMesh = new THREE.Mesh(new THREE.BoxGeometry(0.58, 0.85, 0.08), capeMat);
     this.capeMesh.position.set(0, 1.02, 0.22);
-    this.meshGroup.add(this.capeMesh);
+    this.fallbackGroup.add(this.capeMesh);
 
     const legGeo = new THREE.BoxGeometry(0.22, 0.68, 0.24);
     const leftLeg = new THREE.Mesh(legGeo, bodyMat);
     leftLeg.position.y = -0.34;
     this.leftLegPivot.position.set(-0.16, 0.7, 0);
     this.leftLegPivot.add(leftLeg);
-    this.meshGroup.add(this.leftLegPivot);
+    this.fallbackGroup.add(this.leftLegPivot);
 
     const rightLeg = new THREE.Mesh(legGeo, bodyMat);
     rightLeg.position.y = -0.34;
     this.rightLegPivot.position.set(0.16, 0.7, 0);
     this.rightLegPivot.add(rightLeg);
-    this.meshGroup.add(this.rightLegPivot);
+    this.fallbackGroup.add(this.rightLegPivot);
 
     const armGeo = new THREE.BoxGeometry(0.18, 0.6, 0.18);
     const leftArm = new THREE.Mesh(armGeo, skinMat);
     leftArm.position.y = -0.25;
     this.leftArmPivot.position.set(-0.42, 1.4, 0);
     this.leftArmPivot.add(leftArm);
-    this.meshGroup.add(this.leftArmPivot);
+    this.fallbackGroup.add(this.leftArmPivot);
 
     const rightArm = new THREE.Mesh(armGeo, skinMat);
     rightArm.position.y = -0.25;
     this.rightArmPivot.position.set(0.42, 1.4, 0);
     this.rightArmPivot.add(rightArm);
-    this.meshGroup.add(this.rightArmPivot);
+    this.fallbackGroup.add(this.rightArmPivot);
 
     this.weaponMesh = new THREE.Mesh(
       new THREE.BoxGeometry(0.1, 0.85, 0.12),
@@ -175,6 +179,10 @@ export class PlayerController {
     this.shieldMesh.rotation.x = Math.PI / 2;
     this.shieldMesh.position.set(-0.14, -0.28, -0.22);
     this.leftArmPivot.add(this.shieldMesh);
+
+    this.meshGroup.add(this.fallbackGroup);
+    this.glbRig = new AnimatedCharacterRig("./assets/models/characters/viking.glb", this.fallbackGroup);
+    this.meshGroup.add(this.glbRig.root);
 
     this.bubbleMesh = new THREE.Mesh(
       new THREE.SphereGeometry(1.15, 16, 12),
@@ -375,10 +383,10 @@ export class PlayerController {
       }
     }
 
-    // 2. Stamina & Eitr regeneration
+    // 2. Stamina & Eitr regeneration (18/s base matches Godot)
     const maxStam = this.stats.getStat("maxStamina");
     if (!exerting && !this.blocking) {
-      const stamRate = 16.0 * this.stats.getStat("staminaRegenMult");
+      const stamRate = 18.0 * this.stats.getStat("staminaRegenMult");
       this.stamina = Math.min(maxStam, this.stamina + stamRate * dt);
     }
 
@@ -504,7 +512,7 @@ export class PlayerController {
     this.foods = [];
     this.syncFoodModifiers();
     this.hp = 25;
-    this.stamina = 50;
+    this.stamina = 100;
     this.eitr = 0;
     this.activeShip = null;
     this.onDeath?.(grave);
@@ -525,18 +533,52 @@ export class PlayerController {
     return true;
   }
 
+  public playActionAnim(clipName: string): void {
+    this.glbRig?.playOneShot(clipName);
+  }
+
+  public syncEquipmentVisuals(): void {
+    const wId = this.inventory.equippedWeaponId || "";
+    const sId = this.inventory.equippedShieldId || "";
+    const hId = this.inventory.equippedHeadId || "";
+    const sig = `${wId}|${sId}|${hId}`;
+    if (sig === this.lastEquipSig) return;
+    this.lastEquipSig = sig;
+
+    const wDef = wId ? ITEMS[wId] : null;
+    if (wDef?.weapon?.isBow) {
+      void this.glbRig.equipSocket("rightHand", "");
+      void this.glbRig.equipSocket("leftHand", getGearGlbPath(wId) || "");
+    } else {
+      void this.glbRig.equipSocket("rightHand", getGearGlbPath(wId) || "");
+      void this.glbRig.equipSocket("leftHand", getGearGlbPath(sId) || "");
+    }
+    void this.glbRig.equipSocket("head", getGearGlbPath(hId) || "");
+  }
+
   public updateVisualRig(
     dt: number,
     pos: { x: number; y: number; z: number },
-    speedHoriz: number
+    speedHoriz: number,
+    motionOpts: { swimming?: boolean; sprinting?: boolean; sneaking?: boolean; bowAiming?: boolean } = {}
   ): void {
     this.meshGroup.position.set(pos.x, pos.y, pos.z);
     this.meshGroup.rotation.y = this.yawRad;
 
+    this.bubbleMesh.visible = this.magicShieldHp > 0;
+    this.syncEquipmentVisuals();
+
+    if (this.glbRig.loaded) {
+      this.glbRig.update(dt, speedHoriz, {
+        ...motionOpts,
+        blocking: this.blocking,
+      });
+      return;
+    }
+
     this.weaponMesh.visible = Boolean(this.inventory.equippedWeaponId);
     this.shieldMesh.visible = Boolean(this.inventory.equippedShieldId);
     this.capeMesh.visible = Boolean(this.inventory.equippedCapeId);
-    this.bubbleMesh.visible = this.magicShieldHp > 0;
 
     if (speedHoriz > 0.3) {
       this.animTime += dt * Math.min(12, speedHoriz * 1.9);

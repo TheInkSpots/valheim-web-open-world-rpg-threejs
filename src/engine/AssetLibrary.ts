@@ -1,0 +1,313 @@
+// Shared GLB Model Cache, SkeletonUtils Cloner, Bone Sockets & AnimationMixer Driver
+// Follows threejs-gltf-loading & threejs-materials-lighting skills (r187)
+import * as THREE from "three/webgpu";
+import { GLTFLoader, type GLTF } from "three/addons/loaders/GLTFLoader.js";
+import * as SkeletonUtils from "three/addons/utils/SkeletonUtils.js";
+
+export interface CachedAsset {
+  scene: THREE.Group;
+  animations: THREE.AnimationClip[];
+}
+
+const loader = new GLTFLoader();
+const assetCache = new Map<string, Promise<CachedAsset | null>>();
+let sharedHumanoidClipsPromise: Promise<THREE.AnimationClip[]> | null = null;
+
+function canFetchInEnv(): boolean {
+  return typeof window !== "undefined" && typeof fetch === "function";
+}
+
+function tuneLoadedScene(root: THREE.Object3D): void {
+  root.traverse((obj) => {
+    if ((obj as THREE.Mesh).isMesh) {
+      const mesh = obj as THREE.Mesh;
+      mesh.castShadow = true;
+      mesh.receiveShadow = true;
+      const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+      for (const m of mats) {
+        if (!m) continue;
+        const std = m as THREE.MeshStandardMaterial;
+        // Preserve Valheim crisp stylized look while keeping PBR lighting valid
+        if (std.map) {
+          std.map.colorSpace = THREE.SRGBColorSpace;
+          std.map.magFilter = THREE.NearestFilter;
+          std.map.minFilter = THREE.LinearMipmapLinearFilter;
+          std.map.needsUpdate = true;
+        }
+      }
+    }
+  });
+}
+
+export function loadGlbAsset(url: string): Promise<CachedAsset | null> {
+  if (!url || !canFetchInEnv()) return Promise.resolve(null);
+  let p = assetCache.get(url);
+  if (!p) {
+    p = loader
+      .loadAsync(url)
+      .then((gltf: GLTF) => {
+        tuneLoadedScene(gltf.scene);
+        return { scene: gltf.scene, animations: gltf.animations || [] };
+      })
+      .catch(() => null);
+    assetCache.set(url, p);
+  }
+  return p;
+}
+
+export async function cloneStaticGlb(url: string): Promise<THREE.Object3D | null> {
+  const asset = await loadGlbAsset(url);
+  if (!asset) return null;
+  const clone = asset.scene.clone(true);
+  clone.traverse((o) => {
+    if ((o as THREE.Mesh).isMesh) {
+      o.castShadow = true;
+      o.receiveShadow = true;
+    }
+  });
+  return clone;
+}
+
+export function getSharedHumanoidClips(): Promise<THREE.AnimationClip[]> {
+  if (!sharedHumanoidClipsPromise) {
+    sharedHumanoidClipsPromise = loadGlbAsset("./assets/models/characters/viking.glb").then(
+      (a) => a?.animations ?? []
+    );
+  }
+  return sharedHumanoidClipsPromise;
+}
+
+export type SocketName = "rightHand" | "leftHand" | "head";
+
+const SOCKET_BONE_CANDIDATES: Record<SocketName, string[]> = {
+  rightHand: ["Hand.R", "Hand_R", "handslot.r", "hand.r", "RightHand"],
+  leftHand: ["Hand.L", "Hand_L", "handslot.l", "hand.l", "LeftHand"],
+  head: ["Head", "head"],
+};
+
+function findBone(root: THREE.Object3D, candidates: string[]): THREE.Object3D | null {
+  for (const name of candidates) {
+    const found = root.getObjectByName(name);
+    if (found) return found;
+  }
+  const lower = candidates.map((c) => c.toLowerCase());
+  let match: THREE.Object3D | null = null;
+  root.traverse((obj) => {
+    if (!match && lower.includes(obj.name.toLowerCase())) match = obj;
+  });
+  return match;
+}
+
+export class AnimatedCharacterRig {
+  public root = new THREE.Group();
+  public loaded = false;
+  public mixer: THREE.AnimationMixer | null = null;
+
+  private glbRoot: THREE.Object3D | null = null;
+  private actions = new Map<string, THREE.AnimationAction>();
+  private currentLoco = "";
+  private activeOneShot: THREE.AnimationAction | null = null;
+  private oneShotRemaining = 0;
+  private sockets = new Map<SocketName, THREE.Group>();
+  private equippedPaths = new Map<SocketName, string>();
+  private pendingEquip = new Map<SocketName, string>();
+  private disposed = false;
+
+  constructor(
+    url: string,
+    private fallbackGroup: THREE.Object3D | null,
+    private options: {
+      scale?: number;
+      tintHex?: number;
+      reuseHumanoidClips?: boolean;
+    } = {}
+  ) {
+    void this.init(url);
+  }
+
+  private async init(url: string): Promise<void> {
+    const asset = await loadGlbAsset(url);
+    if (!asset || this.disposed) return;
+
+    // SkeletonUtils.clone ensures every player/creature clone owns its own skeleton
+    const cloned = SkeletonUtils.clone(asset.scene);
+    const scale = this.options.scale ?? 1;
+    if (scale !== 1) cloned.scale.setScalar(scale);
+
+    if (this.options.tintHex !== undefined) {
+      const tint = new THREE.Color(this.options.tintHex);
+      cloned.traverse((obj) => {
+        if ((obj as THREE.Mesh).isMesh) {
+          const mesh = obj as THREE.Mesh;
+          if (mesh.material && !Array.isArray(mesh.material)) {
+            const mat = (mesh.material as THREE.MeshStandardMaterial).clone();
+            if (mat.color) mat.color.lerp(tint, 0.28);
+            mesh.material = mat;
+          }
+        }
+      });
+    }
+
+    cloned.traverse((obj) => {
+      if ((obj as THREE.Mesh).isMesh) {
+        obj.castShadow = true;
+        obj.receiveShadow = true;
+      }
+    });
+
+    this.glbRoot = cloned;
+    this.root.add(cloned);
+    if (this.fallbackGroup) this.fallbackGroup.visible = false;
+
+    // Bind bone sockets
+    for (const sockName of ["rightHand", "leftHand", "head"] as SocketName[]) {
+      const bone = findBone(cloned, SOCKET_BONE_CANDIDATES[sockName]);
+      if (bone) {
+        const g = new THREE.Group();
+        g.name = `Socket_${sockName}`;
+        bone.add(g);
+        this.sockets.set(sockName, g);
+      }
+    }
+
+    // Bind animations (native clips, or shared humanoid clips if skeleton matches)
+    let clips = asset.animations;
+    if (clips.length === 0 && this.options.reuseHumanoidClips && this.sockets.has("rightHand")) {
+      clips = await getSharedHumanoidClips();
+    }
+    if (clips.length > 0 && !this.disposed) {
+      this.mixer = new THREE.AnimationMixer(cloned);
+      for (const clip of clips) {
+        const action = this.mixer.clipAction(clip);
+        this.actions.set(clip.name, action);
+      }
+      this.playLocomotion("Idle", 0.01);
+    }
+
+    this.loaded = true;
+
+    // Apply any equipment requested before GLB finished loading
+    for (const [sock, path] of this.pendingEquip.entries()) {
+      void this.equipSocket(sock, path);
+    }
+    this.pendingEquip.clear();
+  }
+
+  public async equipSocket(socketName: SocketName, glbPath: string): Promise<void> {
+    if (!this.loaded) {
+      this.pendingEquip.set(socketName, glbPath);
+      return;
+    }
+    if (this.equippedPaths.get(socketName) === glbPath) return;
+    this.equippedPaths.set(socketName, glbPath);
+
+    const sock = this.sockets.get(socketName);
+    if (!sock) return;
+    while (sock.children.length > 0) {
+      sock.remove(sock.children[0]);
+    }
+    if (!glbPath) return;
+    const mesh = await cloneStaticGlb(glbPath);
+    if (!mesh || this.disposed) return;
+    if (this.equippedPaths.get(socketName) !== glbPath) return;
+    sock.add(mesh);
+  }
+
+  public playLocomotion(clipName: string, fadeSec = 0.16): void {
+    if (!this.mixer) return;
+    const resolved = this.actions.has(clipName)
+      ? clipName
+      : this.actions.has("Run") && clipName === "Sprint"
+        ? "Run"
+        : this.actions.has("Walk") && (clipName === "Run" || clipName === "Swim_Move")
+          ? "Walk"
+          : this.actions.has("Idle")
+            ? "Idle"
+            : "";
+    if (!resolved || resolved === this.currentLoco) return;
+
+    const next = this.actions.get(resolved)!;
+    const prev = this.currentLoco ? this.actions.get(this.currentLoco) : undefined;
+    next.enabled = true;
+    next.setLoop(THREE.LoopRepeat, Infinity);
+    next.reset().play();
+    if (prev && prev !== next) {
+      prev.crossFadeTo(next, fadeSec, false);
+    }
+    this.currentLoco = resolved;
+  }
+
+  public playOneShot(clipName: string, fadeSec = 0.08): void {
+    if (!this.mixer) return;
+    const action = this.actions.get(clipName);
+    if (!action) return;
+    action.reset();
+    action.setLoop(THREE.LoopOnce, 1);
+    action.clampWhenFinished = false;
+    action.enabled = true;
+    action.setEffectiveWeight(1);
+    action.play();
+    if (this.activeOneShot && this.activeOneShot !== action) {
+      this.activeOneShot.fadeOut(fadeSec);
+    }
+    const curLoco = this.currentLoco ? this.actions.get(this.currentLoco) : undefined;
+    if (curLoco) {
+      curLoco.crossFadeTo(action, fadeSec, false);
+    }
+    this.activeOneShot = action;
+    this.oneShotRemaining = Math.max(0.18, action.getClip().duration - fadeSec);
+  }
+
+  public update(dt: number, speed: number, opts: {
+    swimming?: boolean;
+    sprinting?: boolean;
+    sneaking?: boolean;
+    blocking?: boolean;
+    bowAiming?: boolean;
+  } = {}): void {
+    if (!this.mixer) return;
+
+    if (this.activeOneShot) {
+      this.oneShotRemaining -= dt;
+      if (this.oneShotRemaining <= 0) {
+        const curLoco = this.currentLoco ? this.actions.get(this.currentLoco) : undefined;
+        if (curLoco) {
+          curLoco.reset().play();
+          this.activeOneShot.crossFadeTo(curLoco, 0.14, false);
+        } else {
+          this.activeOneShot.fadeOut(0.14);
+        }
+        this.activeOneShot = null;
+      }
+    } else {
+      let desired = "Idle";
+      if (opts.swimming) {
+        desired = speed > 0.35 ? "Swim_Move" : "Swim_Idle";
+      } else if (opts.bowAiming && this.actions.has("Bow_Draw")) {
+        desired = "Bow_Draw";
+      } else if (opts.blocking && this.actions.has("Block_Hold") && speed < 0.5) {
+        desired = "Block_Hold";
+      } else if (speed > 0.35) {
+        if (opts.sneaking && this.actions.has("Sneak_Walk")) desired = "Sneak_Walk";
+        else if (opts.sprinting || speed > 6.6) desired = "Sprint";
+        else if (speed > 3.2) desired = "Run";
+        else desired = "Walk";
+      } else if (opts.sneaking && this.actions.has("Sneak_Idle")) {
+        desired = "Sneak_Idle";
+      }
+      this.playLocomotion(desired, 0.16);
+    }
+
+    this.mixer.update(dt);
+  }
+
+  public dispose(): void {
+    this.disposed = true;
+    this.mixer?.stopAllAction();
+    this.mixer = null;
+    if (this.glbRoot) {
+      this.root.remove(this.glbRoot);
+      this.glbRoot = null;
+    }
+  }
+}

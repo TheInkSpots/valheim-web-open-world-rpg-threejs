@@ -42,6 +42,13 @@ describe("Survival Crafting DAG, 3-Slot Food, RPG Modifier Stack & Combat Balanc
       "mushroom",
       "honey",
       "raw_meat",
+      "raw_deer_meat",
+      "raw_lox_meat",
+      "red_mushroom",
+      "fine_wood",
+      "yggdrasil_wood",
+      "barley_flour",
+      "withered_bone",
       "hard_antler",
       "torn_spirit",
     ]);

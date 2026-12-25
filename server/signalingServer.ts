@@ -1,22 +1,21 @@
-// Node.js 22+ WebRTC Star-Topology Signaling Server (WebRTC.md §2)
+// Node.js 22+ WebRTC Star-Topology Signaling Server — 100% protocol-identical to Godot server/signaling-server.js
 import { WebSocketServer, WebSocket } from "ws";
 import http from "node:http";
 import crypto from "node:crypto";
 import { fileURLToPath } from "node:url";
 
 export interface Peer {
-  peerId: number; // 0 = Host (initially), 1..9 = Clients (lowest peerId becomes host on migration)
+  peerId: number; // 1 = Host, 2..10 = Guests (matches Godot WebRTCMultiplayerPeer)
   name: string;
   ws: WebSocket;
   isAlive: boolean;
 }
 
 export interface Room {
+  roomId: string;
   code: string;
-  worldSeed: string;
-  passwordHash?: string;
+  createdAt: string;
   maxPlayers: number;
-  hostId: number;
   peers: Map<number, Peer>;
 }
 
@@ -26,19 +25,29 @@ export interface TurnIceServer {
   credential?: string;
 }
 
-export function generateTurnCredentials(secret: string, username: string): TurnIceServer {
-  const ttl = Math.floor(Date.now() / 1000) + 43200; // 12h
-  const turnUser = `${ttl}:${username}`;
-  const credential = crypto.createHmac("sha1", secret).update(turnUser).digest("base64");
-  return {
-    urls: ["turn:turn.valheimweb.gg:3478"],
-    username: turnUser,
-    credential,
-  };
+const DEFAULT_ROOM_CODE = "MIDGARD";
+const DEFAULT_ICE_SERVERS: TurnIceServer[] = [
+  {
+    urls: [
+      "stun:stun.l.google.com:19302",
+      "stun:stun1.l.google.com:19302",
+      "stun:stun.cloudflare.com:3478",
+    ],
+  },
+];
+
+export function normalizeRoomCode(raw: unknown): string {
+  const cleaned = String(raw || DEFAULT_ROOM_CODE)
+    .trim()
+    .toUpperCase()
+    .replace(/[^A-Z0-9_-]/g, "")
+    .slice(0, 24);
+  return cleaned || DEFAULT_ROOM_CODE;
 }
 
 export function allocatePeerId(room: Room): number | null {
-  for (let id = 1; id < room.maxPlayers; id++) {
+  if (room.peers.size >= room.maxPlayers) return null;
+  for (let id = 2; id <= 1000; id++) {
     if (!room.peers.has(id)) return id;
   }
   return null;
@@ -53,18 +62,68 @@ export interface SignalingServerHandle {
 }
 
 export function startSignalingServer(
-  port = Number(process.env.PORT || 8080),
+  port = Number(process.env.PORT || 8012),
   host = "127.0.0.1"
 ): Promise<SignalingServerHandle> {
   const rooms = new Map<string, Room>();
-  const turnSecret = process.env.TURN_SECRET || "valheim-web-dev-turn-secret";
+
+  const send = (ws: WebSocket, payload: Record<string, unknown>) => {
+    if (ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify(payload));
+    }
+  };
+
+  const findRoom = (codeOrId: string): Room | null => {
+    const key = normalizeRoomCode(codeOrId);
+    if (rooms.has(key)) return rooms.get(key)!;
+    for (const room of rooms.values()) {
+      if (room.roomId.toUpperCase() === key) return room;
+    }
+    return null;
+  };
+
+  const pruneDeadPeers = (room: Room) => {
+    for (const [id, peer] of room.peers.entries()) {
+      if (peer.ws.readyState !== WebSocket.OPEN) {
+        room.peers.delete(id);
+      }
+    }
+  };
 
   const httpServer = http.createServer((req, res) => {
-    res.writeHead(200, {
-      "Content-Type": "application/json",
-      "Access-Control-Allow-Origin": "*",
-    });
-    res.end(JSON.stringify({ ok: true, service: "valheim-signaling", rooms: rooms.size }));
+    res.setHeader("Access-Control-Allow-Origin", "*");
+    res.setHeader("Access-Control-Allow-Methods", "GET, OPTIONS");
+    res.setHeader("Content-Type", "application/json; charset=utf-8");
+
+    if (req.method === "OPTIONS") {
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+
+    const urlPath = (req.url || "/").split("?")[0];
+    if (urlPath === "/" || urlPath === "/health") {
+      const roomList = Array.from(rooms.values()).map((r) => ({
+        roomId: r.roomId,
+        roomCode: r.code,
+        players: r.peers.size,
+        maxPlayers: r.maxPlayers,
+        createdAt: r.createdAt,
+      }));
+      res.writeHead(200);
+      res.end(
+        JSON.stringify({
+          status: "ok",
+          service: "valheim-webrtc-signaling",
+          activeRooms: rooms.size,
+          rooms: roomList,
+        })
+      );
+      return;
+    }
+
+    res.writeHead(404);
+    res.end(JSON.stringify({ error: "Not found" }));
   });
 
   const wss = new WebSocketServer({ server: httpServer, maxPayload: 32 * 1024 });
@@ -81,36 +140,12 @@ export function startSignalingServer(
       }
     }
   }, 30000);
-
-  const buildIceServers = (username: string): TurnIceServer[] => {
-    const servers: TurnIceServer[] = [{ urls: "stun:stun.l.google.com:19302" }];
-    if (process.env.TURN_SECRET) {
-      servers.push(generateTurnCredentials(turnSecret, username));
-    }
-    return servers;
-  };
-
-  const broadcastRoomPlayers = (room: Room) => {
-    const players = [...room.peers.values()].map((p) => ({
-      peerId: p.peerId,
-      name: p.name,
-      isHost: p.peerId === room.hostId,
-    }));
-    const payload = JSON.stringify({
-      type: "ROOM_PLAYERS",
-      hostId: room.hostId,
-      players,
-    });
-    for (const peer of room.peers.values()) {
-      if (peer.ws.readyState === WebSocket.OPEN) {
-        peer.ws.send(payload);
-      }
-    }
-  };
+  heartbeatInterval.unref();
 
   wss.on("connection", (ws) => {
     let activeRoom: Room | null = null;
     let myPeerId = -1;
+    let myName = "Viking";
 
     ws.on("pong", () => {
       if (activeRoom && myPeerId !== -1) {
@@ -119,205 +154,168 @@ export function startSignalingServer(
       }
     });
 
+    const leaveCurrentRoom = () => {
+      if (!activeRoom || myPeerId === -1) return;
+      const room = activeRoom;
+      const prevId = myPeerId;
+      const prevName = myName;
+      activeRoom = null;
+      myPeerId = -1;
+
+      const cur = room.peers.get(prevId);
+      if (!cur || cur.ws !== ws) return;
+      room.peers.delete(prevId);
+
+      if (prevId === 1) {
+        for (const peer of room.peers.values()) {
+          send(peer.ws, { type: "host_disconnected", room: room.code, roomId: room.roomId });
+          try {
+            peer.ws.close();
+          } catch {
+            // ignore
+          }
+        }
+        rooms.delete(room.code);
+      } else {
+        const hostPeer = room.peers.get(1);
+        if (hostPeer) {
+          send(hostPeer.ws, { type: "peer_left", id: prevId, name: prevName });
+        }
+        if (room.peers.size === 0) {
+          rooms.delete(room.code);
+        }
+      }
+    };
+
+    const hostRoom = (code: string, rawName: unknown) => {
+      leaveCurrentRoom();
+      const existing = rooms.get(code);
+      if (existing) {
+        pruneDeadPeers(existing);
+        if (existing.peers.has(1)) {
+          send(ws, {
+            type: "error",
+            message: `Room '${code}' already has an active host (roomId=${existing.roomId}).`,
+          });
+          return;
+        }
+        rooms.delete(code);
+      }
+      const roomId = `RM-${crypto.randomBytes(3).toString("hex").toUpperCase()}`;
+      const name = String(rawName || "Host").replace(/[\r\n]+/g, " ").trim().slice(0, 24) || "Host";
+      const room: Room = {
+        roomId,
+        code,
+        createdAt: new Date().toISOString(),
+        maxPlayers: 10,
+        peers: new Map([[1, { peerId: 1, name, ws, isAlive: true }]]),
+      };
+      rooms.set(code, room);
+      activeRoom = room;
+      myPeerId = 1;
+      myName = name;
+
+      send(ws, {
+        type: "hosted",
+        room: code,
+        roomId,
+        id: 1,
+        iceServers: DEFAULT_ICE_SERVERS,
+      });
+    };
+
+    const joinRoom = (codeOrId: string, rawName: unknown) => {
+      leaveCurrentRoom();
+      const name = String(rawName || "Viking").replace(/[\r\n]+/g, " ").trim().slice(0, 24) || "Viking";
+      const room = findRoom(codeOrId);
+      if (!room) {
+        send(ws, { type: "error", message: `Room '${codeOrId}' not found.` });
+        return;
+      }
+      pruneDeadPeers(room);
+      const hostPeer = room.peers.get(1);
+      if (!hostPeer) {
+        rooms.delete(room.code);
+        send(ws, { type: "error", message: `Host for room '${room.code}' is no longer online.` });
+        return;
+      }
+      const assignedId = allocatePeerId(room);
+      if (assignedId === null) {
+        send(ws, { type: "error", message: `Room '${room.code}' is full (${room.maxPlayers}/${room.maxPlayers}).` });
+        return;
+      }
+
+      myPeerId = assignedId;
+      myName = name;
+      activeRoom = room;
+      room.peers.set(assignedId, { peerId: assignedId, name, ws, isAlive: true });
+
+      send(ws, {
+        type: "joined",
+        room: room.code,
+        roomId: room.roomId,
+        id: assignedId,
+        host_id: 1,
+        iceServers: DEFAULT_ICE_SERVERS,
+      });
+      send(hostPeer.ws, { type: "peer_joined", id: assignedId, name });
+    };
+
     ws.on("message", (raw) => {
       let msg: Record<string, unknown>;
       try {
         msg = JSON.parse(raw.toString()) as Record<string, unknown>;
       } catch {
-        ws.send(JSON.stringify({ type: "ERROR", code: "INVALID_JSON" }));
         return;
       }
+      if (!msg || typeof msg !== "object") return;
 
-      if (msg.type === "PING") {
-        if (activeRoom && myPeerId !== -1) {
-          const p = activeRoom.peers.get(myPeerId);
-          if (p) p.isAlive = true;
-        }
-        ws.send(JSON.stringify({ type: "PONG" }));
-        return;
-      }
-
-      if (msg.type === "CREATE_ROOM") {
-        let code = crypto.randomBytes(3).toString("hex").toUpperCase();
-        while (rooms.has(code)) {
-          code = crypto.randomBytes(3).toString("hex").toUpperCase();
-        }
-        const maxPlayers = Math.max(2, Math.min(10, Number(msg.maxPlayers || 10)));
-        const worldSeed = String(msg.worldSeed || "VALHEIM").slice(0, 64);
-        const name = String(msg.playerName || "Viking Host").slice(0, 32);
-        const passwordHash =
-          typeof msg.passwordHash === "string" ? msg.passwordHash : undefined;
-
-        myPeerId = 0;
-        activeRoom = {
-          code,
-          worldSeed,
-          passwordHash,
-          maxPlayers,
-          hostId: 0,
-          peers: new Map([[0, { peerId: 0, name, ws, isAlive: true }]]),
-        };
-        rooms.set(code, activeRoom);
-
-        ws.send(
-          JSON.stringify({
-            type: "ROOM_CREATED",
-            roomCode: code,
-            peerId: 0,
-            hostId: 0,
-            worldSeed,
-            iceServers: buildIceServers(`host-${code}`),
-          })
-        );
-        broadcastRoomPlayers(activeRoom);
-        return;
-      }
-
-      if (msg.type === "JOIN_ROOM") {
-        const roomCode = String(msg.roomCode || "").trim().toUpperCase();
-        const room = rooms.get(roomCode);
-        if (!room) {
-          ws.send(JSON.stringify({ type: "ERROR", code: "NOT_FOUND" }));
+      switch (msg.type) {
+        case "ping":
+          if (activeRoom && myPeerId !== -1) {
+            const p = activeRoom.peers.get(myPeerId);
+            if (p) p.isAlive = true;
+          }
+          send(ws, { type: "pong" });
           return;
-        }
-        if (room.passwordHash && room.passwordHash !== msg.passwordHash) {
-          ws.send(JSON.stringify({ type: "ERROR", code: "BAD_PASSWORD" }));
+
+        case "host":
+          hostRoom(normalizeRoomCode(msg.room), msg.name);
           return;
-        }
-        const assignedId = allocatePeerId(room);
-        if (assignedId === null) {
-          ws.send(JSON.stringify({ type: "ERROR", code: "ROOM_FULL" }));
+
+        case "join":
+          joinRoom(normalizeRoomCode(msg.room), msg.name);
+          return;
+
+        case "join_or_host": {
+          const code = normalizeRoomCode(msg.room);
+          const existing = findRoom(code);
+          if (existing) pruneDeadPeers(existing);
+          if (!existing || !existing.peers.has(1)) {
+            hostRoom(code, msg.name);
+          } else {
+            joinRoom(existing.code, msg.name);
+          }
           return;
         }
 
-        const name = String(msg.playerName || `Viking ${assignedId}`).slice(0, 32);
-        myPeerId = assignedId;
-        activeRoom = room;
-        room.peers.set(assignedId, { peerId: assignedId, name, ws, isAlive: true });
+        case "p2p_connected":
+          return;
 
-        ws.send(
-          JSON.stringify({
-            type: "ROOM_JOINED",
-            roomCode: room.code,
-            peerId: assignedId,
-            hostId: room.hostId,
-            worldSeed: room.worldSeed,
-            iceServers: buildIceServers(`p${assignedId}-${room.code}`),
-          })
-        );
-
-        // Notify ALL existing peers that a player entered (Host initiates WebRTC offer)
-        for (const peer of room.peers.values()) {
-          if (peer.peerId !== assignedId && peer.ws.readyState === WebSocket.OPEN) {
-            peer.ws.send(
-              JSON.stringify({
-                type: "PEER_JOINED",
-                peerId: assignedId,
-                playerName: name,
-              })
-            );
+        case "offer":
+        case "answer":
+        case "candidate": {
+          if (!activeRoom) return;
+          const targetPeer = activeRoom.peers.get(Number(msg.to));
+          if (targetPeer) {
+            send(targetPeer.ws, { ...msg, from: myPeerId });
           }
+          return;
         }
-        broadcastRoomPlayers(room);
-        return;
-      }
-
-      if (
-        activeRoom &&
-        typeof msg.type === "string" &&
-        ["SIGNAL_OFFER", "SIGNAL_ANSWER", "SIGNAL_ICE"].includes(msg.type)
-      ) {
-        const targetId = Number(msg.targetPeerId);
-        const target = activeRoom.peers.get(targetId);
-        if (target && target.ws.readyState === WebSocket.OPEN) {
-          target.ws.send(
-            JSON.stringify({
-              ...msg,
-              fromPeerId: myPeerId,
-            })
-          );
-        }
-        return;
-      }
-
-      // Chatroom broadcast to all peers in room
-      if (activeRoom && msg.type === "CHAT_MSG") {
-        const text = String(msg.text || "").trim().slice(0, 300);
-        if (!text) return;
-        const sender = activeRoom.peers.get(myPeerId);
-        const payload = JSON.stringify({
-          type: "CHAT_MSG",
-          fromPeerId: myPeerId,
-          senderName: sender?.name || `Viking ${myPeerId}`,
-          text,
-          timestamp: Date.now(),
-        });
-        for (const peer of activeRoom.peers.values()) {
-          if (peer.ws.readyState === WebSocket.OPEN) {
-            peer.ws.send(payload);
-          }
-        }
-        return;
-      }
-
-      // WSS fallback relay for player state & reliable events when strict NAT blocks WebRTC P2P
-      if (activeRoom && (msg.type === "RELAY_STATE" || msg.type === "RELAY_EVENT")) {
-        const targetId = msg.targetPeerId !== undefined ? Number(msg.targetPeerId) : null;
-        const payload = JSON.stringify({
-          ...msg,
-          fromPeerId: myPeerId,
-        });
-        for (const peer of activeRoom.peers.values()) {
-          if (peer.peerId === myPeerId) continue;
-          if (targetId !== null && peer.peerId !== targetId) continue;
-          if (peer.ws.readyState === WebSocket.OPEN) {
-            peer.ws.send(payload);
-          }
-        }
-        return;
       }
     });
 
-    ws.on("close", () => {
-      if (!activeRoom || myPeerId === -1) return;
-      const leavingName = activeRoom.peers.get(myPeerId)?.name || `Viking ${myPeerId}`;
-      activeRoom.peers.delete(myPeerId);
-
-      if (activeRoom.peers.size === 0) {
-        rooms.delete(activeRoom.code);
-        return;
-      }
-
-      if (myPeerId === activeRoom.hostId) {
-        const nextHostId = Math.min(...activeRoom.peers.keys());
-        activeRoom.hostId = nextHostId;
-        for (const peer of activeRoom.peers.values()) {
-          if (peer.ws.readyState === WebSocket.OPEN) {
-            peer.ws.send(
-              JSON.stringify({
-                type: "HOST_MIGRATE",
-                newHostPeerId: nextHostId,
-                peerIds: [...activeRoom.peers.keys()],
-              })
-            );
-          }
-        }
-      } else {
-        for (const peer of activeRoom.peers.values()) {
-          if (peer.ws.readyState === WebSocket.OPEN) {
-            peer.ws.send(
-              JSON.stringify({
-                type: "PEER_LEFT",
-                peerId: myPeerId,
-                playerName: leavingName,
-                reason: "DISCONNECTED",
-              })
-            );
-          }
-        }
-      }
-      broadcastRoomPlayers(activeRoom);
-    });
+    ws.on("close", leaveCurrentRoom);
   });
 
   return new Promise((resolve) => {
@@ -342,13 +340,12 @@ export function startSignalingServer(
   });
 }
 
-// Run standalone when invoked directly (`pnpm run server`)
 const isEntry =
   process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1];
 if (isEntry) {
-  const port = Number(process.env.PORT || 8080);
-  const host = process.env.HOST || "127.0.0.1";
+  const port = Number(process.env.PORT || 8012);
+  const host = process.env.HOST || "0.0.0.0";
   startSignalingServer(port, host).then((handle) => {
-    console.log(`[Signaling] Listening on ws://${host}:${handle.port}`);
+    console.log(`[Signaling] Valheim WebRTC Signaling Server listening on ws://${host}:${handle.port}`);
   });
 }

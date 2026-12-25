@@ -32,9 +32,44 @@ export class PhysicsWorld {
   public stepFrame(dt: number, onFixedStep: (fixedDt: number) => void): number {
     this.accumulator += Math.min(dt, 0.1);
     let substeps = 0;
+    const w = this.world as unknown as {
+      physicsPipeline?: {
+        step: (...args: unknown[]) => void;
+      };
+      gravity?: unknown;
+      integrationParameters?: unknown;
+      islands?: unknown;
+      broadPhase?: unknown;
+      narrowPhase?: unknown;
+      bodies?: unknown;
+      colliders?: unknown;
+      softBodies?: unknown;
+      impulseJoints?: unknown;
+      multibodyJoints?: unknown;
+      ccdSolver?: unknown;
+    };
+    const fastStep = Boolean(w.physicsPipeline && w.broadPhase && w.colliders);
+
     while (this.accumulator >= FIXED_DT && substeps < MAX_PHYSICS_SUBSTEPS) {
       onFixedStep(FIXED_DT);
-      this.world.step();
+      if (fastStep) {
+        // Bypass Rapier v0.21 mapNewSoftBodies() which crosses WASM->JS for every collider 60x/sec
+        w.physicsPipeline!.step(
+          w.gravity,
+          w.integrationParameters,
+          w.islands,
+          w.broadPhase,
+          w.narrowPhase,
+          w.bodies,
+          w.colliders,
+          w.softBodies,
+          w.impulseJoints,
+          w.multibodyJoints,
+          w.ccdSolver
+        );
+      } else {
+        this.world.step();
+      }
       this.accumulator -= FIXED_DT;
       substeps++;
     }

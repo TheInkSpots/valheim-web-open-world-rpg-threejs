@@ -1,9 +1,14 @@
-// Lightweight WebSocket signaling client (WebRTC.md §2)
+// Godot-compatible WebSocket signaling client (matches valheim-web-open-world-rpg-godot/server/signaling-server.js)
+
+export const DEFAULT_SIGNALING_URL = "wss://valheim.298787.xyz";
+export const DEFAULT_ROOM_CODE = "MIDGARD";
 
 export interface RoomPlayerInfo {
   peerId: number;
   name: string;
   isHost: boolean;
+  pvp?: boolean;
+  zone?: { x: number; y: number };
 }
 
 export interface ChatMessage {
@@ -11,58 +16,61 @@ export interface ChatMessage {
   senderName: string;
   text: string;
   timestamp: number;
+  timeStr?: string;
   system?: boolean;
 }
 
-export interface RelayedPlayerState {
-  pos: { x: number; y: number; z: number };
-  yawRad: number;
-  hp: number;
-  flags: number;
-  animState: number;
-}
-
 export type SignalingMessage =
-  | {
-      type: "ROOM_CREATED";
-      roomCode: string;
-      peerId: number;
-      hostId: number;
-      worldSeed: string;
-      iceServers: RTCIceServer[];
-    }
-  | {
-      type: "ROOM_JOINED";
-      roomCode: string;
-      peerId: number;
-      hostId: number;
-      worldSeed: string;
-      iceServers: RTCIceServer[];
-    }
-  | { type: "ROOM_PLAYERS"; hostId: number; players: RoomPlayerInfo[] }
-  | { type: "PEER_JOINED"; peerId: number; playerName: string }
-  | { type: "PEER_LEFT"; peerId: number; playerName?: string; reason: string }
-  | { type: "CHAT_MSG"; fromPeerId: number; senderName: string; text: string; timestamp: number }
-  | { type: "RELAY_STATE"; fromPeerId: number; state: RelayedPlayerState }
-  | { type: "RELAY_EVENT"; fromPeerId: number; eventType: string; payload: unknown }
-  | { type: "SIGNAL_OFFER"; fromPeerId: number; targetPeerId: number; sdp: RTCSessionDescriptionInit }
-  | { type: "SIGNAL_ANSWER"; fromPeerId: number; targetPeerId: number; sdp: RTCSessionDescriptionInit }
-  | { type: "SIGNAL_ICE"; fromPeerId: number; targetPeerId: number; candidate: RTCIceCandidateInit }
-  | { type: "HOST_MIGRATE"; newHostPeerId: number; peerIds: number[] }
-  | { type: "PONG" }
-  | { type: "ERROR"; code: string };
+  | { type: "hosted"; room: string; roomId: string; id: number; iceServers?: RTCIceServer[] }
+  | { type: "joined"; room: string; roomId: string; id: number; host_id?: number; iceServers?: RTCIceServer[] }
+  | { type: "peer_joined"; id: number; name?: string }
+  | { type: "peer_left"; id: number; name?: string }
+  | { type: "offer"; from: number; sdp: string }
+  | { type: "answer"; from: number; sdp: string }
+  | { type: "candidate"; from: number; media: string; index: number; name: string }
+  | { type: "host_disconnected"; room: string; roomId?: string }
+  | { type: "pong" }
+  | { type: "error"; message: string };
 
 const STORAGE_WS_KEY = "valheim_signaling_url";
 
 export function normalizeSignalingUrl(raw: string): string {
-  const trimmed = raw.trim();
-  if (!trimmed) return "";
-  if (trimmed.startsWith("https://")) return "wss://" + trimmed.slice("https://".length);
-  if (trimmed.startsWith("http://")) return "ws://" + trimmed.slice("http://".length);
-  if (!trimmed.startsWith("ws://") && !trimmed.startsWith("wss://")) {
-    return `wss://${trimmed}`;
+  let trimmed = raw.trim();
+  while (
+    (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+    (trimmed.startsWith("'") && trimmed.endsWith("'"))
+  ) {
+    if (trimmed.length < 2) break;
+    trimmed = trimmed.slice(1, -1).trim();
   }
-  return trimmed;
+  if (!trimmed) return "";
+  if (trimmed.includes("?ws=") || trimmed.includes("&ws=")) {
+    try {
+      const u = new URL(trimmed);
+      const extracted = u.searchParams.get("ws");
+      if (extracted) return normalizeSignalingUrl(extracted);
+    } catch {
+      // fall through
+    }
+  }
+  while (trimmed.endsWith("/")) trimmed = trimmed.slice(0, -1);
+  if (trimmed.toLowerCase().endsWith("/health")) {
+    trimmed = trimmed.slice(0, -7);
+    while (trimmed.endsWith("/")) trimmed = trimmed.slice(0, -1);
+  }
+  if (!trimmed) return "";
+  if (trimmed.startsWith("https://")) return "wss://" + trimmed.slice(8);
+  if (trimmed.startsWith("http://")) return "ws://" + trimmed.slice(7);
+  if (trimmed.startsWith("wss://") || trimmed.startsWith("ws://")) return trimmed;
+  if (
+    trimmed.startsWith("localhost") ||
+    trimmed.startsWith("127.0.0.1") ||
+    trimmed.startsWith("192.168.") ||
+    trimmed.startsWith("10.")
+  ) {
+    return "ws://" + trimmed;
+  }
+  return "wss://" + trimmed;
 }
 
 export function saveSignalingUrl(url: string): void {
@@ -81,16 +89,12 @@ export function defaultSignalingUrl(): string {
   }
   const envUrl = (import.meta as unknown as { env?: Record<string, string> }).env?.VITE_SIGNALING_URL;
   if (envUrl) return normalizeSignalingUrl(envUrl);
-  if (typeof window !== "undefined") {
-    const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
-    return `${proto}//${window.location.host}/ws`;
-  }
-  return "ws://127.0.0.1:8080";
+  return DEFAULT_SIGNALING_URL;
 }
 
 export class SignalingClient {
   private ws: WebSocket | null = null;
-  private keepaliveTimer: number | null = null;
+  private keepaliveTimer: ReturnType<typeof setInterval> | null = null;
   public onMessage: ((msg: SignalingMessage) => void) | null = null;
   public onClose: (() => void) | null = null;
 
@@ -141,16 +145,14 @@ export class SignalingClient {
 
   private startKeepalive(): void {
     this.stopKeepalive();
-    if (typeof window !== "undefined") {
-      this.keepaliveTimer = window.setInterval(() => {
-        this.send({ type: "PING" });
-      }, 25000);
-    }
+    this.keepaliveTimer = setInterval(() => {
+      this.send({ type: "ping" });
+    }, 25000);
   }
 
   private stopKeepalive(): void {
-    if (this.keepaliveTimer !== null && typeof window !== "undefined") {
-      window.clearInterval(this.keepaliveTimer);
+    if (this.keepaliveTimer !== null) {
+      clearInterval(this.keepaliveTimer);
       this.keepaliveTimer = null;
     }
   }

@@ -4,7 +4,9 @@ import type * as RAPIER_TYPES from "@dimforge/rapier3d-compat";
 import type { RapierModule } from "../physics/rapier";
 import { GROUP_BUILDING, GROUP_TERRAIN, packCollisionGroups } from "../physics/PhysicsWorld";
 import { CREATURES, CreatureDef } from "../shared/gameData";
+import { AnimatedCharacterRig } from "../engine/AssetLibrary";
 import { ZoneStreamer } from "../world/ZoneStreamer";
+import type { GodotEnemySnapshot } from "../net/NetworkManager";
 
 export enum AIState {
   Idle = 0,
@@ -42,6 +44,9 @@ export interface ActiveCreature {
   wanderTarget: { x: number; z: number } | null;
   bb: AIBlackboard;
   mesh: THREE.Group;
+  rig: AnimatedCharacterRig;
+  isNetworkPuppet?: boolean;
+  targetPos?: { x: number; y: number; z: number };
   onAttackLand?: (c: ActiveCreature) => void;
 }
 
@@ -99,18 +104,28 @@ export class CreatureManager {
     const maxHp = Math.round(def.hp * starHpMult);
 
     const grp = new THREE.Group();
+    const fallback = new THREE.Group();
     const mat = this.getCreatureMaterial(def);
     const body = new THREE.Mesh(this.sharedBodyGeo, mat);
     body.scale.setScalar(def.scale);
     body.position.y = 0.65 * def.scale;
     body.castShadow = true;
-    grp.add(body);
+    fallback.add(body);
 
     const head = new THREE.Mesh(this.sharedHeadGeo, mat);
     head.scale.setScalar(def.scale);
     head.position.set(0, 1.05 * def.scale, -0.65 * def.scale);
     head.castShadow = true;
-    grp.add(head);
+    fallback.add(head);
+    grp.add(fallback);
+
+    const rigScale = 1 + stars * 0.14;
+    const rig = new AnimatedCharacterRig(def.glbPath, fallback, {
+      scale: rigScale,
+      tintHex: stars === 2 ? 0xff4560 : stars === 1 ? 0xffd145 : undefined,
+      reuseHumanoidClips: true,
+    });
+    grp.add(rig.root);
 
     if (stars > 0) {
       const starBadge = new THREE.Mesh(
@@ -149,6 +164,7 @@ export class CreatureManager {
         lastPosSample: { x: pos.x, z: pos.z },
       },
       mesh: grp,
+      rig,
     };
 
     this.creatures.set(netId, creature);
@@ -158,8 +174,37 @@ export class CreatureManager {
   public removeCreature(netId: number): void {
     const c = this.creatures.get(netId);
     if (!c) return;
+    c.rig.dispose();
     this.scene.remove(c.mesh);
     this.creatures.delete(netId);
+  }
+
+  public applyNetworkSnapshot(enemies: GodotEnemySnapshot[], isFullSync: boolean): void {
+    const seen = new Set<number>();
+    for (const e of enemies) {
+      if (e.boss) continue;
+      seen.add(e.id);
+      let c = this.creatures.get(e.id);
+      if (!c) {
+        const archId = CREATURES[e.arch] ? e.arch : "greyling";
+        c = this.spawnCreature(archId, { x: e.x, y: e.y, z: e.z }, Math.min(2, Math.max(0, e.stars)) as 0 | 1 | 2, e.id) ?? undefined;
+        if (!c) continue;
+        c.isNetworkPuppet = true;
+        c.targetPos = { x: e.x, y: e.y, z: e.z };
+      }
+      c.hp = e.hp;
+      c.maxHp = Math.max(1, e.mhp);
+      c.yawRad = e.yaw;
+      c.state = e.st as AIState;
+      c.targetPos = { x: e.x, y: e.y, z: e.z };
+    }
+    if (isFullSync) {
+      for (const [id, c] of [...this.creatures.entries()]) {
+        if (c.isNetworkPuppet && !seen.has(id)) {
+          this.removeCreature(id);
+        }
+      }
+    }
   }
 
   public staggerCreature(netId: number, durationSec = 1.5): void {
@@ -168,6 +213,7 @@ export class CreatureManager {
     c.state = AIState.Staggered;
     c.staggerTimer = durationSec;
     c.bb.stateTime = 0;
+    c.rig.playOneShot("Hit_Stagger");
   }
 
   private transitionState(c: ActiveCreature, next: AIState): void {
@@ -182,8 +228,28 @@ export class CreatureManager {
     playerSneaking: boolean,
     firePositions: Array<{ x: number; z: number }>,
     isNight: boolean,
-    onAttackPlayer: (c: ActiveCreature, damage: number) => void
+    onAttackPlayer: (c: ActiveCreature, damage: number) => void,
+    isAuthority = true
   ): void {
+    if (!isAuthority) {
+      // Smoothly interpolate Host-synced network puppets
+      const k = 1 - Math.exp(-12 * dt);
+      for (const c of this.creatures.values()) {
+        if (c.targetPos) {
+          const dx = c.targetPos.x - c.pos.x;
+          const dz = c.targetPos.z - c.pos.z;
+          c.pos.x += dx * k;
+          c.pos.y += (c.targetPos.y - c.pos.y) * k;
+          c.pos.z += dz * k;
+          const spd = Math.hypot(dx, dz) / Math.max(0.016, dt);
+          c.rig.update(dt, spd);
+        }
+        c.mesh.position.set(c.pos.x, c.pos.y, c.pos.z);
+        c.mesh.rotation.y = c.yawRad;
+      }
+      return;
+    }
+
     // Spawn creatures from active detail zones
     this.spawnSyncAccum += dt;
     if (this.spawnSyncAccum >= 1.5) {
@@ -208,16 +274,18 @@ export class CreatureManager {
 
     this.toRemoveIds.length = 0;
     for (const c of this.creatures.values()) {
-      const distPlayer = Math.hypot(playerPos.x - c.pos.x, playerPos.z - c.pos.z);
-      if (distPlayer > 140) {
+      const pdx = playerPos.x - c.pos.x;
+      const pdz = playerPos.z - c.pos.z;
+      const distPlayerSq = pdx * pdx + pdz * pdz;
+      if (distPlayerSq > 19600) {
         this.toRemoveIds.push(c.netId);
         continue;
       }
 
       if (runPerception) {
-        const dx = playerPos.x - c.pos.x;
-        const dz = playerPos.z - c.pos.z;
-        const d2 = dx * dx + dz * dz;
+        const dx = pdx;
+        const dz = pdz;
+        const d2 = distPlayerSq;
         c.bb.distSq = d2;
         const detectRange = c.def.aggroRange * (playerSneaking ? 0.55 : 1.0);
 
@@ -242,15 +310,24 @@ export class CreatureManager {
         }
         c.bb.canSeePlayer = sees;
         if (sees) {
-          c.bb.lastKnownPos = { ...playerPos };
+          if (!c.bb.lastKnownPos) {
+            c.bb.lastKnownPos = { x: playerPos.x, y: playerPos.y, z: playerPos.z };
+          } else {
+            c.bb.lastKnownPos.x = playerPos.x;
+            c.bb.lastKnownPos.y = playerPos.y;
+            c.bb.lastKnownPos.z = playerPos.z;
+          }
         }
       }
 
       // Check fire fear
       let nearFire = false;
-      if (c.def.fearsFire) {
-        for (const f of firePositions) {
-          if (Math.hypot(f.x - c.pos.x, f.z - c.pos.z) < 6.5) {
+      if (c.def.fearsFire && firePositions.length > 0) {
+        for (let fi = 0; fi < firePositions.length; fi++) {
+          const f = firePositions[fi];
+          const fdx = f.x - c.pos.x;
+          const fdz = f.z - c.pos.z;
+          if (fdx * fdx + fdz * fdz < 42.25) {
             nearFire = true;
             break;
           }
@@ -284,14 +361,21 @@ export class CreatureManager {
             this.transitionState(c, c.def.hostile ? AIState.Alert : AIState.Flee);
           } else {
             // Gentle wander
-            if (!c.wanderTarget || Math.hypot(c.wanderTarget.x - c.pos.x, c.wanderTarget.z - c.pos.z) < 1.2) {
+            const wdx = c.wanderTarget ? c.wanderTarget.x - c.pos.x : 0;
+            const wdz = c.wanderTarget ? c.wanderTarget.z - c.pos.z : 0;
+            if (!c.wanderTarget || wdx * wdx + wdz * wdz < 1.44) {
               const ang = ((c.netId * 137 + Math.floor(c.bb.stateTime)) % 628) / 100;
-              c.wanderTarget = {
-                x: c.homePos.x + Math.cos(ang) * 7,
-                z: c.homePos.z + Math.sin(ang) * 7,
-              };
+              if (!c.wanderTarget) {
+                c.wanderTarget = {
+                  x: c.homePos.x + Math.cos(ang) * 7,
+                  z: c.homePos.z + Math.sin(ang) * 7,
+                };
+              } else {
+                c.wanderTarget.x = c.homePos.x + Math.cos(ang) * 7;
+                c.wanderTarget.z = c.homePos.z + Math.sin(ang) * 7;
+              }
             }
-            this.steerToward(c, c.wanderTarget.x, c.wanderTarget.z, c.def.speed * 0.35, dt);
+            this.steerToward(c, c.wanderTarget.x, c.wanderTarget.z, c.def.speed * 0.35, dt, runPerception || distPlayerSq < 1225);
           }
           break;
 
@@ -314,6 +398,9 @@ export class CreatureManager {
         case AIState.Telegraph:
           // Face player while winding up melee strike so player can read & parry!
           c.yawRad = Math.atan2(-(playerPos.x - c.pos.x), -(playerPos.z - c.pos.z));
+          if (c.bb.stateTime <= dt * 1.5) {
+            c.rig.playOneShot("Attack_1");
+          }
           if (c.bb.stateTime >= c.telegraphDuration) {
             if (dist <= attackRange + 0.9) {
               const starDmgMult = c.stars === 2 ? 1.6 : c.stars === 1 ? 1.3 : 1.0;
@@ -352,9 +439,11 @@ export class CreatureManager {
       c.bb.stuckTimer += dt;
       if (c.bb.stuckTimer >= 2.0) {
         c.bb.stuckTimer = 0;
-        const moved = Math.hypot(c.pos.x - c.bb.lastPosSample.x, c.pos.z - c.bb.lastPosSample.z);
-        c.bb.lastPosSample = { x: c.pos.x, z: c.pos.z };
-        if (moved < 0.4 && c.state === AIState.Chase) {
+        const mdx = c.pos.x - c.bb.lastPosSample.x;
+        const mdz = c.pos.z - c.bb.lastPosSample.z;
+        c.bb.lastPosSample.x = c.pos.x;
+        c.bb.lastPosSample.z = c.pos.z;
+        if (mdx * mdx + mdz * mdz < 0.16 && c.state === AIState.Chase) {
           c.wanderTarget = null;
           c.pos.x += (Math.random() - 0.5) * 1.5;
           c.pos.z += (Math.random() - 0.5) * 1.5;
@@ -363,8 +452,15 @@ export class CreatureManager {
 
       c.mesh.position.set(c.pos.x, c.pos.y, c.pos.z);
       c.mesh.rotation.y = c.yawRad;
-      // Telegraph visual windup lean
-      c.mesh.rotation.x = c.state === AIState.Telegraph ? -0.32 : 0;
+      // Telegraph visual windup lean (procedural fallback only; GLB uses Attack_1)
+      c.mesh.rotation.x = !c.rig.loaded && c.state === AIState.Telegraph ? -0.32 : 0;
+      const animSpeed =
+        c.state === AIState.Chase || c.state === AIState.Flee
+          ? c.def.speed
+          : c.state === AIState.Idle && c.wanderTarget
+            ? c.def.speed * 0.35
+            : 0;
+      c.rig.update(dt, animSpeed);
     }
 
     for (let i = 0; i < this.toRemoveIds.length; i++) {
@@ -377,20 +473,23 @@ export class CreatureManager {
     tx: number,
     tz: number,
     speed: number,
-    dt: number
+    dt: number,
+    snapHeight = true
   ): void {
     const dx = tx - c.pos.x;
     const dz = tz - c.pos.z;
-    const dist = Math.hypot(dx, dz);
-    if (dist < 0.15) return;
+    const distSq = dx * dx + dz * dz;
+    if (distSq < 0.0225) return;
 
+    const dist = Math.sqrt(distSq);
     const nx = dx / dist;
     const nz = dz / dist;
     c.pos.x += nx * speed * dt;
     c.pos.z += nz * speed * dt;
 
-    const [groundY] = this.streamer.sampler.sampleBiomeAndHeight(c.pos.x, c.pos.z);
-    c.pos.y = c.def.biome === 5 ? 0 : groundY;
+    if (snapHeight) {
+      c.pos.y = c.def.biome === 5 ? 0 : this.streamer.sampler.sampleHeightOnly(c.pos.x, c.pos.z);
+    }
     c.yawRad = Math.atan2(-nx, -nz);
   }
 }

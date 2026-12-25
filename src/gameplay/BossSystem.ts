@@ -1,6 +1,7 @@
 // 8 Forsaken Boss Encounters, Sacrificial Stones Trophy Hooks & Forsaken Powers (README §4)
 import * as THREE from "three/webgpu";
 import { BossDef, FORSAKEN_BOSSES } from "../shared/gameData";
+import { AnimatedCharacterRig } from "../engine/AssetLibrary";
 import { ZoneStreamer } from "../world/ZoneStreamer";
 import { InventoryAndCrafting } from "./InventoryAndCrafting";
 import { PlayerController } from "./PlayerController";
@@ -15,6 +16,7 @@ export interface ActiveBoss {
   staggerTimer: number;
   attackTimer: number;
   mesh: THREE.Group;
+  rig: AnimatedCharacterRig;
 }
 
 export class BossSystem {
@@ -56,6 +58,7 @@ export class BossSystem {
     }
 
     const grp = new THREE.Group();
+    const fallback = new THREE.Group();
     const s = def.scale * 0.62;
     const hideMat = new THREE.MeshStandardMaterial({
       color: 0x2d241e,
@@ -68,49 +71,38 @@ export class BossSystem {
       roughness: 0.35,
     });
 
-    // Stylized Stag/Titan body + 4 legs + horned head + branching antlers
+    // Stylized fallback body + real Boss GLB rig
     const torso = new THREE.Mesh(new THREE.BoxGeometry(1.1 * s, 1.15 * s, 2.1 * s), hideMat);
     torso.position.y = 1.55 * s;
     torso.castShadow = true;
-    grp.add(torso);
+    fallback.add(torso);
 
     const legGeo = new THREE.BoxGeometry(0.28 * s, 1.25 * s, 0.28 * s);
     for (const [lx, lz] of [[-0.4, 0.75], [0.4, 0.75], [-0.4, -0.75], [0.4, -0.75]]) {
       const leg = new THREE.Mesh(legGeo, hideMat);
       leg.position.set(lx * s, 0.65 * s, lz * s);
       leg.castShadow = true;
-      grp.add(leg);
+      fallback.add(leg);
     }
-
-    const neck = new THREE.Mesh(new THREE.BoxGeometry(0.65 * s, 1.1 * s, 0.65 * s), hideMat);
-    neck.position.set(0, 2.35 * s, -0.95 * s);
-    neck.rotation.x = -0.35;
-    grp.add(neck);
 
     const head = new THREE.Mesh(new THREE.BoxGeometry(0.72 * s, 0.68 * s, 0.9 * s), hideMat);
     head.position.set(0, 2.85 * s, -1.35 * s);
     head.castShadow = true;
-    grp.add(head);
+    fallback.add(head);
 
     const eyeGeo = new THREE.SphereGeometry(0.11 * s, 6, 6);
     for (const ex of [-0.22, 0.22]) {
       const eye = new THREE.Mesh(eyeGeo, auraMat);
       eye.position.set(ex * s, 2.9 * s, -1.78 * s);
-      grp.add(eye);
+      fallback.add(eye);
     }
+    grp.add(fallback);
 
-    for (const side of [-1, 1]) {
-      const antler = new THREE.Mesh(new THREE.CylinderGeometry(0.06 * s, 0.14 * s, 1.9 * s, 6), auraMat);
-      antler.position.set(side * 0.65 * s, 3.7 * s, -1.2 * s);
-      antler.rotation.z = -side * 0.45;
-      antler.rotation.x = 0.25;
-      grp.add(antler);
-
-      const tine = new THREE.Mesh(new THREE.CylinderGeometry(0.04 * s, 0.08 * s, 0.95 * s, 5), auraMat);
-      tine.position.set(side * 1.05 * s, 4.15 * s, -1.35 * s);
-      tine.rotation.z = side * 0.3;
-      grp.add(tine);
-    }
+    const rig = new AnimatedCharacterRig(def.glbPath, fallback, {
+      scale: 1.0,
+      reuseHumanoidClips: true,
+    });
+    grp.add(rig.root);
 
     const spawnPos = { x: altarPos.x, y: altarPos.y, z: altarPos.z - 6 };
     grp.position.set(spawnPos.x, spawnPos.y, spawnPos.z);
@@ -126,6 +118,7 @@ export class BossSystem {
       staggerTimer: 0,
       attackTimer: 1.8,
       mesh: grp,
+      rig,
     };
     return { ok: true, boss: this.activeBoss };
   }
@@ -161,10 +154,12 @@ export class BossSystem {
     if (b.attackTimer <= 0) {
       b.attackTimer = 2.6;
       if (dist <= 6.5) {
+        b.rig.playOneShot("Attack_Heavy");
         onBossAttack(b, b.def.damage);
       }
     }
 
+    b.rig.update(dt, dist > 3.8 ? 5.4 : 0);
     b.mesh.position.set(b.pos.x, b.pos.y, b.pos.z);
     b.mesh.rotation.y = b.yawRad;
   }
@@ -177,6 +172,7 @@ export class BossSystem {
 
     const def = b.def;
     this.defeatedBosses.add(def.index);
+    b.rig.dispose();
     this.scene.remove(b.mesh);
     this.activeBoss = null;
     return { killed: true, def };

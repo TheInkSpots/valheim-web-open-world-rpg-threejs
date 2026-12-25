@@ -14,6 +14,7 @@ import {
   ZONE_SIZE,
   ZONE_VERTS,
   ZoneAltarPlacement,
+  ZoneDungeonPlacement,
   ZoneOrePlacement,
   ZonePickupPlacement,
   ZonePlacementData,
@@ -24,6 +25,7 @@ import {
 } from "../shared/terrainMath";
 import { buildChunkData, ChunkResult } from "../workers/terrain.worker";
 import { GameTextureSet } from "../engine/TextureFactory";
+import { cloneStaticGlb } from "../engine/AssetLibrary";
 import {
   createBiomeTerrainMaterial,
   createHorizonTerrainMaterial,
@@ -42,6 +44,7 @@ export interface ActiveTreeState {
   trunkInstIdx: number;
   canopyInstIdx: number;
   canopyKind: "beech" | "pine";
+  glbMesh?: THREE.Object3D;
 }
 
 export interface ActiveFallingLog {
@@ -50,7 +53,7 @@ export interface ActiveFallingLog {
   mesh: THREE.Mesh;
   hp: number;
   ttl: number;
-  woodType: "wood" | "core_wood";
+  woodType: ZoneTreePlacement["woodType"];
   qty: number;
 }
 
@@ -86,7 +89,8 @@ interface LoadedChunk {
   pickups: ActivePickupState[];
   ores: ActiveOreState[];
   altars: Array<{ data: ZoneAltarPlacement; mesh: THREE.Group }>;
-  vegvisirs: Array<{ data: ZoneVegvisirPlacement; mesh: THREE.Mesh }>;
+  vegvisirs: Array<{ data: ZoneVegvisirPlacement; mesh: THREE.Object3D }>;
+  dungeons: Array<{ data: ZoneDungeonPlacement; mesh: THREE.Object3D }>;
   trunkInst: THREE.InstancedMesh | null;
   beechInst: THREE.InstancedMesh | null;
   pineInst: THREE.InstancedMesh | null;
@@ -179,6 +183,17 @@ export class ZoneStreamer {
     emissiveIntensity: 0.65,
   });
   private dummy = new THREE.Object3D();
+  private colorTmp = new THREE.Color();
+
+  // 4 Global InstancedMeshes replacing 100 per-chunk InstancedMeshes (cuts WebGPU RenderObjects by ~96)
+  private globalTrunkInst!: THREE.InstancedMesh;
+  private globalBeechInst!: THREE.InstancedMesh;
+  private globalPineInst!: THREE.InstancedMesh;
+  private globalPickupInst!: THREE.InstancedMesh;
+  private globalPropsDirty = false;
+  private readonly MAX_GLOBAL_TREES = 560;
+  private readonly MAX_GLOBAL_PICKUPS = 480;
+  private readonly HORIZON_RADIUS = 4; // 9x9 ring (576m x 576m) = 56 meshes vs 144
 
   constructor(
     public seed: number,
@@ -201,6 +216,43 @@ export class ZoneStreamer {
       map: textures.barkTex,
       roughness: 0.9,
     });
+
+    this.globalTrunkInst = new THREE.InstancedMesh(this.trunkGeo, this.trunkMat, this.MAX_GLOBAL_TREES);
+    this.globalTrunkInst.castShadow = true;
+    this.globalTrunkInst.receiveShadow = true;
+    this.globalTrunkInst.frustumCulled = false;
+    this.globalTrunkInst.count = 0;
+    this.scene.add(this.globalTrunkInst);
+
+    this.globalBeechInst = new THREE.InstancedMesh(
+      this.canopyGeo,
+      this.foliageMaterials.beech.material,
+      this.MAX_GLOBAL_TREES
+    );
+    this.globalBeechInst.castShadow = true;
+    this.globalBeechInst.frustumCulled = false;
+    this.globalBeechInst.count = 0;
+    this.scene.add(this.globalBeechInst);
+
+    this.globalPineInst = new THREE.InstancedMesh(
+      this.canopyGeo,
+      this.foliageMaterials.pine.material,
+      this.MAX_GLOBAL_TREES
+    );
+    this.globalPineInst.castShadow = true;
+    this.globalPineInst.frustumCulled = false;
+    this.globalPineInst.count = 0;
+    this.scene.add(this.globalPineInst);
+
+    this.globalPickupInst = new THREE.InstancedMesh(
+      this.pickupGeo,
+      this.pickupMat,
+      this.MAX_GLOBAL_PICKUPS
+    );
+    this.globalPickupInst.castShadow = false;
+    this.globalPickupInst.frustumCulled = false;
+    this.globalPickupInst.count = 0;
+    this.scene.add(this.globalPickupInst);
 
     this.oceanHandle = createOceanMaterial();
     const oceanGeo = new THREE.PlaneGeometry(460, 460, 64, 64);
@@ -271,7 +323,8 @@ export class ZoneStreamer {
 
     for (let i = 0; i < FORSAKEN_BOSSES.length; i++) {
       const boss = FORSAKEN_BOSSES[i];
-      const ang = (i / FORSAKEN_BOSSES.length) * Math.PI * 2;
+      // Offset ring by PI/8 so no stone pillar blocks the initial camera behind spawn (0, 4)
+      const ang = ((i + 0.5) / FORSAKEN_BOSSES.length) * Math.PI * 2;
       const r = 9.5;
       const px = Math.cos(ang) * r;
       const pz = Math.sin(ang) * r;
@@ -282,6 +335,14 @@ export class ZoneStreamer {
       pillar.castShadow = true;
       pillar.receiveShadow = true;
       this.sacrificialStonesGroup.add(pillar);
+
+      void cloneStaticGlb("./assets/models/world/altars/sacrificial_stone.glb").then((glb) => {
+        if (!glb) return;
+        glb.position.set(px, 0, pz);
+        glb.rotation.y = -ang + Math.PI / 2;
+        this.sacrificialStonesGroup.add(glb);
+        pillar.visible = false;
+      });
 
       const hookMat = new THREE.MeshStandardMaterial({
         color: boss.color,
@@ -352,18 +413,19 @@ export class ZoneStreamer {
       }
     }
 
-    // Time-slice Rapier heightfield & ore voxel BVH mounting: 1 per frame during exploration
+    // Time-slice Rapier heightfield, tree & ore voxel BVH mounting: 1 per frame during exploration
     let budget = this.physicsStreamer.zones.size < 4 ? 9 : 1;
     while (this.colliderMountQueue.length > 0 && budget > 0) {
       const item = this.colliderMountQueue.shift()!;
       const chunk = this.detailChunks.get(item.key);
       if (chunk) {
-        this.physicsStreamer.mountTerrainZone(item.zoneX, item.zoneZ, item.rapierHeights);
-        for (const ore of chunk.ores) {
-          this.remountOrePhysics(ore);
-        }
+        this.mountZonePhysics(chunk, item.rapierHeights);
         budget--;
       }
+    }
+
+    if (this.globalPropsDirty) {
+      this.rebuildGlobalPropInstances();
     }
 
     // 12m zone-boundary hysteresis deadzone: prevents flip-flopping on 64m seams (e.g. x = 0)
@@ -386,15 +448,116 @@ export class ZoneStreamer {
     this.lastCenterZoneZ = czZ;
 
     this.reconcileRings(czX, czZ);
+    if (this.globalPropsDirty) {
+      this.rebuildGlobalPropInstances();
+    }
+  }
+
+  private mountZonePhysics(chunk: LoadedChunk, rapierHeights: Float32Array): void {
+    this.physicsStreamer.mountTerrainZone(chunk.zoneX, chunk.zoneZ, rapierHeights);
+    for (const ore of chunk.ores) {
+      this.remountOrePhysics(ore);
+    }
+    for (const tree of chunk.trees) {
+      if (tree.chopped || tree.collider) continue;
+      const colDesc = this.R.ColliderDesc.cylinder(3.0 * tree.data.scale, 0.36 * tree.data.scale)
+        .setTranslation(tree.data.x, tree.data.y + 3.0 * tree.data.scale, tree.data.z)
+        .setCollisionGroups(
+          packCollisionGroups(GROUP_TREE_ORE, GROUP_PLAYER | GROUP_TERRAIN | 0xffff)
+        );
+      tree.collider = this.world.createCollider(colDesc);
+    }
+  }
+
+  private unmountZoneTreeColliders(key: string): void {
+    const chunk = this.detailChunks.get(key);
+    if (!chunk) return;
+    for (const tree of chunk.trees) {
+      if (tree.collider) {
+        this.world.removeCollider(tree.collider, false);
+        tree.collider = null;
+      }
+    }
+  }
+
+  private rebuildGlobalPropInstances(): void {
+    this.globalPropsDirty = false;
+    let tIdx = 0;
+    let bIdx = 0;
+    let pIdx = 0;
+    let pickIdx = 0;
+
+    for (const chunk of this.detailChunks.values()) {
+      for (let i = 0; i < chunk.trees.length; i++) {
+        const tree = chunk.trees[i];
+        if (tree.chopped || tree.glbMesh || tIdx >= this.MAX_GLOBAL_TREES) continue;
+        const d = tree.data;
+        this.dummy.position.set(d.x, d.y + 3.0 * d.scale, d.z);
+        this.dummy.rotation.set(0, (d.zdoId % 7) * 0.9, 0);
+        this.dummy.scale.setScalar(d.scale);
+        this.dummy.updateMatrix();
+        this.globalTrunkInst.setMatrixAt(tIdx, this.dummy.matrix);
+        tree.trunkInstIdx = tIdx++;
+
+        this.dummy.position.set(d.x, d.y + 6.4 * d.scale, d.z);
+        this.dummy.scale.set(d.scale, d.scale * 1.15, d.scale);
+        this.dummy.updateMatrix();
+        if (tree.canopyKind === "pine") {
+          this.globalPineInst.setMatrixAt(pIdx, this.dummy.matrix);
+          tree.canopyInstIdx = pIdx++;
+        } else {
+          this.globalBeechInst.setMatrixAt(bIdx, this.dummy.matrix);
+          tree.canopyInstIdx = bIdx++;
+        }
+      }
+
+      for (let i = 0; i < chunk.pickups.length; i++) {
+        const p = chunk.pickups[i];
+        if (p.collected || pickIdx >= this.MAX_GLOBAL_PICKUPS) continue;
+        const d = p.data;
+        const hex =
+          d.item === "raspberry"
+            ? 0xd62b3d
+            : d.item === "mushroom"
+              ? 0xd96426
+              : d.item === "honey"
+                ? 0xf0be32
+                : d.item === "blueberry"
+                  ? 0x3b67d9
+                  : d.item === "flint"
+                    ? 0xa2acb8
+                    : 0x7a7e85;
+        this.dummy.position.set(d.x, d.y + 0.22, d.z);
+        this.dummy.rotation.set(0, (d.zdoId % 11) * 0.7, 0);
+        this.dummy.scale.setScalar(1);
+        this.dummy.updateMatrix();
+        this.globalPickupInst.setMatrixAt(pickIdx, this.dummy.matrix);
+        this.globalPickupInst.setColorAt(pickIdx, this.colorTmp.setHex(hex));
+        p.instIdx = pickIdx++;
+      }
+    }
+
+    this.globalTrunkInst.count = tIdx;
+    this.globalTrunkInst.instanceMatrix.needsUpdate = true;
+    this.globalBeechInst.count = bIdx;
+    this.globalBeechInst.instanceMatrix.needsUpdate = true;
+    this.globalPineInst.count = pIdx;
+    this.globalPineInst.instanceMatrix.needsUpdate = true;
+    this.globalPickupInst.count = pickIdx;
+    this.globalPickupInst.instanceMatrix.needsUpdate = true;
+    if (this.globalPickupInst.instanceColor) {
+      this.globalPickupInst.instanceColor.needsUpdate = true;
+    }
   }
 
   private reconcileRings(czX: number, czZ: number): void {
     const wantedDetail = new Set<string>();
     const wantedHorizon = new Set<string>();
     const wantedPhysics = new Set<string>();
+    const hr = this.HORIZON_RADIUS;
 
-    for (let dz = -6; dz <= 6; dz++) {
-      for (let dx = -6; dx <= 6; dx++) {
+    for (let dz = -hr; dz <= hr; dz++) {
+      for (let dx = -hr; dx <= hr; dx++) {
         const zx = czX + dx;
         const zz = czZ + dz;
         const key = `${zx},${zz}`;
@@ -412,6 +575,7 @@ export class ZoneStreamer {
     for (const key of [...this.physicsStreamer.zones.keys()]) {
       if (!wantedPhysics.has(key)) {
         this.physicsStreamer.unmountZone(key);
+        this.unmountZoneTreeColliders(key);
       }
     }
 
@@ -455,8 +619,8 @@ export class ZoneStreamer {
       this.requestChunk(j.zx, j.zz, 1);
     }
 
-    for (let dz = -6; dz <= 6; dz++) {
-      for (let dx = -6; dx <= 6; dx++) {
+    for (let dz = -hr; dz <= hr; dz++) {
+      for (let dx = -hr; dx <= hr; dx++) {
         if (Math.abs(dx) <= 2 && Math.abs(dz) <= 2) continue;
         const zx = czX + dx;
         const zz = czZ + dz;
@@ -520,7 +684,7 @@ export class ZoneStreamer {
     const dx = Math.abs(res.zoneX - this.lastCenterZoneX);
     const dz = Math.abs(res.zoneZ - this.lastCenterZoneZ);
     if (res.lodStep === 1 && (dx > 2 || dz > 2)) return;
-    if (res.lodStep === 4 && (dx > 6 || dz > 6 || (dx <= 2 && dz <= 2))) return;
+    if (res.lodStep === 4 && (dx > this.HORIZON_RADIUS || dz > this.HORIZON_RADIUS || (dx <= 2 && dz <= 2))) return;
 
     const geo = new THREE.BufferGeometry();
     geo.setAttribute("position", new THREE.BufferAttribute(res.positions, 3));
@@ -552,6 +716,7 @@ export class ZoneStreamer {
       ores: [],
       altars: [],
       vegvisirs: [],
+      dungeons: [],
       trunkInst: null,
       beechInst: null,
       pineInst: null,
@@ -580,10 +745,7 @@ export class ZoneStreamer {
       });
       if (this.physicsStreamer.zones.size < 4) {
         const item = this.colliderMountQueue.shift()!;
-        this.physicsStreamer.mountTerrainZone(item.zoneX, item.zoneZ, item.rapierHeights);
-        for (const ore of chunk.ores) {
-          this.remountOrePhysics(ore);
-        }
+        this.mountZonePhysics(chunk, item.rapierHeights);
       }
     }
   }
@@ -629,130 +791,54 @@ export class ZoneStreamer {
       precomputedPlacements ?? generateZonePlacements(chunk.zoneX, chunk.zoneZ, this.sampler);
     chunk.placements = placements;
 
+    const treeGlbMap: Record<ZoneTreePlacement["kind"], string> = {
+      beech: "./assets/models/world/trees/beech_tree.glb",
+      oak: "./assets/models/world/trees/beech_tree.glb",
+      birch: "./assets/models/world/trees/birch_tree.glb",
+      pine: "./assets/models/world/trees/pine_tree.glb",
+      fir: "./assets/models/world/trees/pine_tree.glb",
+      swamp_tree: "./assets/models/world/trees/ancient_tree.glb",
+      yggdrasil_shoot: "./assets/models/world/trees/yggdrasil_shoot.glb",
+      ash_tree: "./assets/models/world/trees/ashwood_tree.glb",
+    };
+
     const liveTrees = placements.trees.filter((t) => !this.choppedTreeIds.has(t.zdoId));
-    const beechTrees = liveTrees.filter((t) => t.kind !== "pine" && t.kind !== "fir");
-    const pineTrees = liveTrees.filter((t) => t.kind === "pine" || t.kind === "fir");
-
-    if (liveTrees.length > 0) {
-      const trunkInst = new THREE.InstancedMesh(this.trunkGeo, this.trunkMat, liveTrees.length);
-      trunkInst.castShadow = true;
-      trunkInst.receiveShadow = true;
-      chunk.trunkInst = trunkInst;
-      this.scene.add(trunkInst);
-
-      const beechInst =
-        beechTrees.length > 0
-          ? new THREE.InstancedMesh(
-              this.canopyGeo,
-              this.foliageMaterials.beech.material,
-              beechTrees.length
-            )
-          : null;
-      if (beechInst) {
-        beechInst.castShadow = true;
-        chunk.beechInst = beechInst;
-        this.scene.add(beechInst);
-      }
-
-      const pineInst =
-        pineTrees.length > 0
-          ? new THREE.InstancedMesh(
-              this.canopyGeo,
-              this.foliageMaterials.pine.material,
-              pineTrees.length
-            )
-          : null;
-      if (pineInst) {
-        pineInst.castShadow = true;
-        chunk.pineInst = pineInst;
-        this.scene.add(pineInst);
-      }
-
-      let bIdx = 0;
-      let pIdx = 0;
-      for (let i = 0; i < liveTrees.length; i++) {
-        const tree = liveTrees[i];
-        this.dummy.position.set(tree.x, tree.y + 3.0 * tree.scale, tree.z);
-        this.dummy.rotation.set(0, (tree.zdoId % 7) * 0.9, 0);
-        this.dummy.scale.setScalar(tree.scale);
-        this.dummy.updateMatrix();
-        trunkInst.setMatrixAt(i, this.dummy.matrix);
-
-        const isPine = tree.kind === "pine" || tree.kind === "fir";
-        const canopyInstIdx = isPine ? pIdx++ : bIdx++;
-        this.dummy.position.set(tree.x, tree.y + 6.4 * tree.scale, tree.z);
-        this.dummy.scale.set(tree.scale, tree.scale * 1.15, tree.scale);
-        this.dummy.updateMatrix();
-        if (isPine && pineInst) pineInst.setMatrixAt(canopyInstIdx, this.dummy.matrix);
-        else if (!isPine && beechInst) beechInst.setMatrixAt(canopyInstIdx, this.dummy.matrix);
-
-        const colDesc = this.R.ColliderDesc.cylinder(3.0 * tree.scale, 0.36 * tree.scale)
-          .setTranslation(tree.x, tree.y + 3.0 * tree.scale, tree.z)
-          .setCollisionGroups(
-            packCollisionGroups(GROUP_TREE_ORE, GROUP_PLAYER | GROUP_TERRAIN | 0xffff)
-          );
-        const collider = this.world.createCollider(colDesc);
-
-        chunk.trees.push({
-          data: tree,
-          zoneKey: chunk.key,
-          hp: tree.hp,
-          maxHp: tree.hp,
-          chopped: false,
-          collider,
-          trunkInstIdx: i,
-          canopyInstIdx,
-          canopyKind: isPine ? "pine" : "beech",
-        });
-      }
-      trunkInst.instanceMatrix.needsUpdate = true;
-      if (beechInst) beechInst.instanceMatrix.needsUpdate = true;
-      if (pineInst) pineInst.instanceMatrix.needsUpdate = true;
+    for (let i = 0; i < liveTrees.length; i++) {
+      const tree = liveTrees[i];
+      const isPine = tree.kind === "pine" || tree.kind === "fir";
+      const treeState: ActiveTreeState = {
+        data: tree,
+        zoneKey: chunk.key,
+        hp: tree.hp,
+        maxHp: tree.hp,
+        chopped: false,
+        collider: null,
+        trunkInstIdx: -1,
+        canopyInstIdx: -1,
+        canopyKind: isPine ? "pine" : "beech",
+      };
+      chunk.trees.push(treeState);
+      void cloneStaticGlb(treeGlbMap[tree.kind]).then((glb) => {
+        if (!glb || treeState.chopped || !this.detailChunks.has(chunk.key)) return;
+        glb.position.set(tree.x, tree.y, tree.z);
+        glb.rotation.y = (tree.zdoId % 7) * 0.9;
+        glb.scale.setScalar(tree.scale);
+        this.scene.add(glb);
+        treeState.glbMesh = glb;
+        this.globalPropsDirty = true;
+      });
     }
 
     const livePickups = placements.pickups.filter((p) => !this.collectedPickupIds.has(p.zdoId));
-    if (livePickups.length > 0) {
-      const pickupInst = new THREE.InstancedMesh(
-        this.pickupGeo,
-        this.pickupMat,
-        livePickups.length
-      );
-      pickupInst.castShadow = true;
-      chunk.pickupInst = pickupInst;
-      const colorTmp = new THREE.Color();
-
-      for (let i = 0; i < livePickups.length; i++) {
-        const p = livePickups[i];
-        const hex =
-          p.item === "raspberry"
-            ? 0xd62b3d
-            : p.item === "mushroom"
-              ? 0xd96426
-              : p.item === "honey"
-                ? 0xf0be32
-                : p.item === "blueberry"
-                  ? 0x3b67d9
-                  : p.item === "flint"
-                    ? 0xa2acb8
-                    : 0x7a7e85;
-        this.dummy.position.set(p.x, p.y + 0.22, p.z);
-        this.dummy.rotation.set(0, i * 0.7, 0);
-        this.dummy.scale.setScalar(1);
-        this.dummy.updateMatrix();
-        pickupInst.setMatrixAt(i, this.dummy.matrix);
-        pickupInst.setColorAt(i, colorTmp.setHex(hex));
-
-        chunk.pickups.push({
-          data: p,
-          zoneKey: chunk.key,
-          collected: false,
-          instIdx: i,
-        });
-      }
-      pickupInst.instanceMatrix.needsUpdate = true;
-      if (pickupInst.instanceColor) pickupInst.instanceColor.needsUpdate = true;
-      this.scene.add(pickupInst);
+    for (let i = 0; i < livePickups.length; i++) {
+      chunk.pickups.push({
+        data: livePickups[i],
+        zoneKey: chunk.key,
+        collected: false,
+        instIdx: -1,
+      });
     }
+    this.globalPropsDirty = true;
 
     for (const ore of placements.ores) {
       const removed = this.carvedOreVoxels.get(ore.zdoId);
@@ -796,14 +882,46 @@ export class ZoneStreamer {
       grp.add(bowl);
       this.scene.add(grp);
       chunk.altars.push({ data: alt, mesh: grp });
+      void cloneStaticGlb("./assets/models/world/altars/forsaken_altar.glb").then((glb) => {
+        if (!glb || !this.detailChunks.has(chunk.key)) return;
+        grp.add(glb);
+        base.visible = false;
+        bowl.visible = false;
+      });
     }
 
     for (const veg of placements.vegvisirs) {
+      const grp = new THREE.Group();
+      grp.position.set(veg.x, veg.y, veg.z);
       const mesh = new THREE.Mesh(this.vegvisirGeo, this.vegvisirMat);
-      mesh.position.set(veg.x, veg.y + 1.25, veg.z);
+      mesh.position.y = 1.25;
       mesh.castShadow = true;
-      this.scene.add(mesh);
-      chunk.vegvisirs.push({ data: veg, mesh });
+      grp.add(mesh);
+      this.scene.add(grp);
+      chunk.vegvisirs.push({ data: veg, mesh: grp });
+      void cloneStaticGlb("./assets/models/world/altars/vegvisir.glb").then((glb) => {
+        if (!glb || !this.detailChunks.has(chunk.key)) return;
+        grp.add(glb);
+        mesh.visible = false;
+      });
+    }
+
+    const dungeonGlbMap: Record<ZoneDungeonPlacement["dungeonType"], string> = {
+      burial_chamber: "./assets/models/dungeons/burial_entrance.glb",
+      sunken_crypt: "./assets/models/dungeons/sunken_crypt_entrance.glb",
+      frost_cave: "./assets/models/dungeons/frost_cave_entrance.glb",
+      infested_mine: "./assets/models/dungeons/infested_mine_entrance.glb",
+    };
+    for (const dng of placements.dungeons || []) {
+      const grp = new THREE.Group();
+      grp.position.set(dng.x, dng.y, dng.z);
+      grp.rotation.y = dng.rotY;
+      this.scene.add(grp);
+      chunk.dungeons.push({ data: dng, mesh: grp });
+      void cloneStaticGlb(dungeonGlbMap[dng.dungeonType]).then((glb) => {
+        if (!glb || !this.detailChunks.has(chunk.key)) return;
+        grp.add(glb);
+      });
     }
   }
 
@@ -890,26 +1008,16 @@ export class ZoneStreamer {
 
     tree.chopped = true;
     this.choppedTreeIds.add(tree.data.zdoId);
+    if (tree.glbMesh) {
+      this.scene.remove(tree.glbMesh);
+      tree.glbMesh = undefined;
+    }
     if (tree.collider) {
       this.world.removeCollider(tree.collider, false);
       tree.collider = null;
     }
 
-    const chunk = this.detailChunks.get(tree.zoneKey);
-    if (chunk) {
-      this.dummy.position.set(0, -1000, 0);
-      this.dummy.scale.set(0, 0, 0);
-      this.dummy.updateMatrix();
-      if (chunk.trunkInst) {
-        chunk.trunkInst.setMatrixAt(tree.trunkInstIdx, this.dummy.matrix);
-        chunk.trunkInst.instanceMatrix.needsUpdate = true;
-      }
-      const cInst = tree.canopyKind === "pine" ? chunk.pineInst : chunk.beechInst;
-      if (cInst) {
-        cInst.setMatrixAt(tree.canopyInstIdx, this.dummy.matrix);
-        cInst.instanceMatrix.needsUpdate = true;
-      }
-    }
+    this.globalPropsDirty = true;
 
     const logLen = 5.5 * tree.data.scale;
     const logBodyDesc = this.R.RigidBodyDesc.dynamic()
@@ -954,14 +1062,7 @@ export class ZoneStreamer {
     if (p.collected) return false;
     p.collected = true;
     this.collectedPickupIds.add(p.data.zdoId);
-    const chunk = this.detailChunks.get(p.zoneKey);
-    if (chunk?.pickupInst) {
-      this.dummy.position.set(0, -1000, 0);
-      this.dummy.scale.set(0, 0, 0);
-      this.dummy.updateMatrix();
-      chunk.pickupInst.setMatrixAt(p.instIdx, this.dummy.matrix);
-      chunk.pickupInst.instanceMatrix.needsUpdate = true;
-    }
+    this.globalPropsDirty = true;
     return true;
   }
 
@@ -981,23 +1082,17 @@ export class ZoneStreamer {
     this.scene.remove(chunk.mesh);
     chunk.geometry.dispose();
     for (const t of chunk.trees) {
-      if (t.collider) this.world.removeCollider(t.collider, false);
+      if (t.glbMesh) {
+        this.scene.remove(t.glbMesh);
+        t.glbMesh = undefined;
+      }
+      if (t.collider) {
+        this.world.removeCollider(t.collider, false);
+        t.collider = null;
+      }
     }
-    if (chunk.trunkInst) {
-      this.scene.remove(chunk.trunkInst);
-      chunk.trunkInst.dispose();
-    }
-    if (chunk.beechInst) {
-      this.scene.remove(chunk.beechInst);
-      chunk.beechInst.dispose();
-    }
-    if (chunk.pineInst) {
-      this.scene.remove(chunk.pineInst);
-      chunk.pineInst.dispose();
-    }
-    if (chunk.pickupInst) {
-      this.scene.remove(chunk.pickupInst);
-      chunk.pickupInst.dispose();
+    if (chunk.lodStep === 1) {
+      this.globalPropsDirty = true;
     }
     for (const o of chunk.ores) {
       this.scene.remove(o.mesh);
@@ -1009,6 +1104,9 @@ export class ZoneStreamer {
     for (const v of chunk.vegvisirs) {
       this.scene.remove(v.mesh);
     }
+    for (const d of chunk.dungeons) {
+      this.scene.remove(d.mesh);
+    }
   }
 
   public dispose(): void {
@@ -1019,6 +1117,11 @@ export class ZoneStreamer {
     for (const c of this.horizonChunks.values()) this.unloadChunk(c);
     this.detailChunks.clear();
     this.horizonChunks.clear();
+    this.scene.remove(this.globalTrunkInst, this.globalBeechInst, this.globalPineInst, this.globalPickupInst);
+    this.globalTrunkInst.dispose();
+    this.globalBeechInst.dispose();
+    this.globalPineInst.dispose();
+    this.globalPickupInst.dispose();
     this.trunkGeo.dispose();
     this.canopyGeo.dispose();
     this.fallingLogGeo.dispose();

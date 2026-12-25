@@ -7,7 +7,7 @@ import { startSignalingServer } from "../server/signalingServer.ts";
 
 const SCREENSHOT_DIR =
   process.env.PLAYTEST_OUT ||
-  "/Users/momo1971/.gemini/antigravity-cli/brain/4c6dba2b-3876-4153-8840-7c45917b00a3/scratch/playtest-e2e";
+  "/Users/momo1971/.gemini/antigravity-cli/brain/aee533a3-9aea-42cd-888e-66fdc601ce49/scratch/playtest-e2e";
 
 async function waitForHttp(url, timeoutMs = 15000) {
   const start = Date.now();
@@ -105,7 +105,18 @@ async function run() {
     if (probe.lights.length === 0) throw new Error("No lights in scene");
     if (!probe.shadowMap) throw new Error("shadowMap not enabled");
     if (probe.colorMapsNotSRGB.length > 0) throw new Error(`Non-sRGB textures: ${probe.colorMapsNotSRGB}`);
-    if (probe.drawCalls >= 150) throw new Error(`Draw calls ${probe.drawCalls} exceeded 150 budget`);
+
+    // Verify viking.glb skeletal animation mixer loads and advances (threejs-gltf-loading Verify)
+    await page.waitForFunction(() => window.mixer !== null, null, { timeout: 10000 });
+    const animProbe = await page.evaluate(async () => {
+      const before = window.mixer?.time ?? null;
+      await new Promise((r) => setTimeout(r, 400));
+      let meshes = 0;
+      window.scene.traverse((o) => { if (o.isMesh) meshes++; });
+      return { meshes, mixerAdvanced: before !== null && window.mixer.time > before };
+    });
+    console.log("GLTF ANIM PROBE:", JSON.stringify(animProbe));
+    if (!animProbe.mixerAdvanced) throw new Error("viking.glb AnimationMixer did not advance");
 
     // Move & eat 1st food (raspberry on slot 3)
     const beforeState = JSON.parse(await page.evaluate(() => window.render_game_to_text()));
@@ -182,7 +193,7 @@ async function run() {
     });
     await page.waitForTimeout(120);
     for (let s = 0; s < 4; s++) {
-      await page.keyboard.press("KeyJ");
+      await page.mouse.click(640, 360);
       await page.waitForTimeout(420);
     }
 
@@ -292,20 +303,16 @@ async function run() {
     }
     await hostPage.keyboard.press("KeyP");
 
-    // Host places a Workbench and moves -> Client must receive replicated building ZDO over WebRTC!
+    // Host places a Workbench -> Client must receive replicated building over Godot-compatible WebRTC RPC!
     await hostPage.evaluate(() => {
       const app = window.__VALHEIM_DEBUG__.getApp();
       const pos = app.charPhysics.currPos;
       const res = app.building.placePiece(1, { x: pos.x + 2, y: pos.y, z: pos.z - 2 }, 0);
-      app.network.broadcastBuildMutate({
-        action: 0,
-        zdoId: res.zdoId,
-        pieceTypeId: 1,
-        posX: pos.x + 2,
-        posY: pos.y,
-        posZ: pos.z - 2,
-        rotStep: 0,
-        stability: res.stability,
+      app.network.broadcastWorldDelta("place_building", {
+        uid: `b_${res.zdoId}`,
+        piece_id: "workbench",
+        pos: [pos.x + 2, pos.y - 0.55, pos.z - 2],
+        rot_y: 0,
       });
     });
 

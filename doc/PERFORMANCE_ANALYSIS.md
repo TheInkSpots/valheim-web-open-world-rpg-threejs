@@ -207,3 +207,31 @@ All P0–P2 fixes were implemented and re-measured on the rebuilt production `do
 | **Walk Frame JS CPU (`p50 / p99 / max`)** | `0.90 / 1.80 / 3.60 ms` | **`0.80 / 1.20 / 3.20 ms`** | **-33% p99 CPU** |
 | **`applyWorkerChunk` / `streamer.update` Spikes** | Present on boundary crossings | **`0` spikes > 1.5 ms** | **Time-sliced + 12m hysteresis** |
 | **Unit Tests (`pnpm test`) & E2E (`pnpm run playtest`)** | 17/17 unit, E2E pass | **17/17 unit, E2E pass (0 errors)** | **Verified regression-free** |
+
+---
+
+## 7. Pass 2 Deep Profiling: Eliminating the 10-Second V8 MajorGC Stutter
+
+After Pass 1 eliminated DOM/layout churn (`51,225 → 382` nodes), a second Chrome CDP trace with V8 young-generation sampling (`HeapProfiler.startSampling` with `includeObjectsCollectedByMinorGC: true`) uncovered a **6.2 MB/sec (~103 KB/frame) young-generation garbage rate** causing `MinorGC` every **2.1 seconds** (`-13 MB` per sweep) and promoting ~550 KB/cycle into Old Space until a **V8 `MajorGC` (`V8.GC_MARK_COMPACTOR`) stalled every ~10 seconds**:
+
+### Root Causes Found by V8 Young-Gen Sampling (12s Capture = ~68 MB Allocated)
+1. **Rapier v0.21 `world.step()` (`19.3 MB / 12s`, `1.61 MB/s`):** `@dimforge/rapier3d-compat` v0.21 calls `mapNewSoftBodies()` every 60 Hz step, crossing WASM→JS via `__wbg_call` for every collider (`~400` tree/terrain/ore colliders across all 25 detail chunks) and allocating a full collider array in `unmapRemovedColliders()` 60 times/sec—even with zero soft bodies.
+   - **Fix (`src/physics/PhysicsWorld.ts`, `src/world/ZoneStreamer.ts`):** Invoke `world.physicsPipeline.step(...)` directly when no soft bodies are used, and mount tree colliders only inside the active `3×3` physics zones (~70% fewer colliders).
+2. **Three.js WebGPU Scene Graph Churn (`28.0 MB / 12s`, `2.33 MB/s`):** ~380 separate `THREE.Mesh` objects (`144` horizon chunks + `100` per-chunk tree/pickup `InstancedMesh`es + ores/creatures) were sorted (`painterSortStable`) and cache-key-hashed (`cyrb53`) twice per frame (main + shadow passes).
+   - **Fix (`src/world/ZoneStreamer.ts`, `src/engine/Renderer.ts`):** Consolidated `100` per-chunk tree/pickup `InstancedMesh`es into **4 global `InstancedMesh`es** (`globalTrunkInst`, `globalBeechInst`, `globalPineInst`, `globalPickupInst`), trimmed the horizon ring to `9×9` (`56` meshes covering `576m × 576m`), snapped shadow frustum to a 2m grid, and updated shadows at 30 Hz (`sunLight.shadow.autoUpdate = false`).
+3. **`computeContextPrompt()` (`10.8 MB / 12s`, `0.90 MB/s`):** Scanned all 25 detail chunks at 60 Hz with `Math.hypot`.
+   - **Fix (`src/main.ts`):** Throttled to 10 Hz over only the player's local `3×3` chunks using squared distances.
+4. **`sampleBiomeAndHeight()` & `CreatureAI` (`7.9 MB / 12s`, `0.66 MB/s`):** Allocated a new `[h, biomeId]` tuple array ~2,000 times/sec.
+   - **Fix (`src/shared/terrainMath.ts`, `src/gameplay/CreatureAI.ts`, `src/ui/HudAndMenus.ts`):** Added zero-allocation `sampleHeightOnly()` and `sampleBiomeAndHeightInto()`, used squared distances, and reduced ground-snap rate for distant (>35m) creatures.
+
+### Pass 2 Verified Before vs. After (12s Active Sprint + Orbit CDP Trace)
+| Metric | Before Pass 2 | After Pass 2 |
+| :--- | :---: | :---: |
+| **Rapier 60 Hz Allocation (`12s`)** | `19.3 MB` | **`0 KB`** (`-100%`) |
+| **`computeContextPrompt` Allocation (`12s`)** | `10.8 MB` | **`0 KB`** (`-100%`) |
+| **Three.js WebGPU Allocation (`12s`)** | `28.0 MB` | **`13.5 MB`** (`-52%`) |
+| **V8 `JSHeapTotalSize` over 12s** | `35.1 → 49.3 MB` *(+14.2 MB Old Space)* | **`35.6 → 34.6 MB`** *(flat / zero growth)* |
+| **Runtime `MinorGC` Pauses** | `1.8–2.3 ms` every `2.1s` | **`< 0.5 ms`** *(none > 0.5 ms)* |
+| **Runtime `MajorGC` Stutters** | Every `~10s` (`6.6–8.9 ms` headless) | **`0` runtime MajorGCs** |
+| **Frame Spikes > 20 ms (`752` frames)** | Present (`24.1–28.6 ms`) | **`0` spikes (`spikes: []`)** |
+| **Shadow Casters in Scene** | `75` → `24` | **`15`** |

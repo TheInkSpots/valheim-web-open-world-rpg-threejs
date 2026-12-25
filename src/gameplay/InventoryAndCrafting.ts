@@ -21,6 +21,7 @@ export class InventoryAndCrafting {
 
   public equippedWeaponId: string | null = null;
   public equippedShieldId: string | null = null;
+  public equippedHeadId: string | null = null;
   public equippedChestId: string | null = null;
   public equippedCapeId: string | null = null;
   public equippedUtilityId: string | null = null;
@@ -75,7 +76,9 @@ export class InventoryAndCrafting {
       return true;
     }
     if (def.armor) {
-      if (def.armor.slot === "chest") {
+      if (def.armor.slot === "head") {
+        this.equippedHeadId = this.equippedHeadId === itemId ? null : itemId;
+      } else if (def.armor.slot === "chest") {
         this.equippedChestId = this.equippedChestId === itemId ? null : itemId;
       } else if (def.armor.slot === "cape") {
         this.equippedCapeId = this.equippedCapeId === itemId ? null : itemId;
@@ -100,6 +103,7 @@ export class InventoryAndCrafting {
 
   public syncEquipmentModifiers(stats: StatsAndSkills): void {
     const armorItems = [
+      this.equippedHeadId ? ITEMS[this.equippedHeadId] : null,
       this.equippedChestId ? ITEMS[this.equippedChestId] : null,
       this.equippedCapeId ? ITEMS[this.equippedCapeId] : null,
       this.equippedUtilityId ? ITEMS[this.equippedUtilityId] : null,
@@ -315,6 +319,7 @@ export class InventoryAndCrafting {
     }
     this.equippedWeaponId = null;
     this.equippedShieldId = null;
+    this.equippedHeadId = null;
     this.equippedChestId = null;
     this.equippedCapeId = null;
     this.equippedUtilityId = null;

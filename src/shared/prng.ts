@@ -1,18 +1,22 @@
-// Deterministic PRNG & Seed Hashing (procedural-gen Pattern 2)
+// Deterministic PRNG & Seed Hashing — matches Godot SaveManager.hash_seed_string() bit-for-bit
 
 export function hashSeedString(seedStr: string): number {
   const trimmed = seedStr.trim() || "VALHEIM";
-  let h1 = 0xdeadbeef ^ trimmed.length;
-  let h2 = 0x41c6ce57 ^ trimmed.length;
-  for (let i = 0; i < trimmed.length; i++) {
-    const ch = trimmed.charCodeAt(i);
-    h1 = Math.imul(h1 ^ ch, 2654435761);
-    h2 = Math.imul(h2 ^ ch, 1597334677);
+  if (/^-?\d+$/.test(trimmed)) {
+    const n = parseInt(trimmed, 10);
+    if (Number.isSafeInteger(n)) return n;
   }
-  h1 =
-    Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^
-    Math.imul(h2 ^ (h2 >>> 13), 3266489909);
-  return (h1 >>> 0) || 0x1a2b3c4d;
+  // Exact match of Godot SaveManager.hash_seed_string() 64-bit signed FNV-1a
+  let h = 1469598103934665603n;
+  const prime = 1099511628211n;
+  const mask64 = 0xffffffffffffffffn;
+  for (let i = 0; i < trimmed.length; i++) {
+    h = ((h ^ BigInt(trimmed.charCodeAt(i))) * prime) & mask64;
+  }
+  // Signed 64-bit abs(h) & 0x7FFFFFFF (matches Godot GDScript `absi(h) & 0x7FFFFFFF`)
+  const signed = h >= 0x8000000000000000n ? h - 0x10000000000000000n : h;
+  const absVal = signed < 0n ? -signed : signed;
+  return Number(absVal & 0x7fffffffn);
 }
 
 export function splitmix32(seed: number): () => number {
