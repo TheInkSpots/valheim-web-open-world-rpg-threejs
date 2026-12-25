@@ -127,6 +127,18 @@ export class CreatureManager {
     });
     grp.add(rig.root);
 
+    // Give weapon-bearing humanoid bots their signature weapon in Hand.R (matches Godot)
+    const botWeaponMap: Record<string, string> = {
+      skeleton: "./assets/models/weapons/bronze_sword.glb",
+      draugr: "./assets/models/weapons/bronze_axe.glb",
+      fuling: "./assets/models/weapons/club.glb",
+      charred: "./assets/models/weapons/blackmetal_sword.glb",
+      frost_giant: "./assets/models/weapons/iron_mace.glb",
+    };
+    if (botWeaponMap[def.id]) {
+      void rig.equipSocket("rightHand", botWeaponMap[def.id]);
+    }
+
     if (stars > 0) {
       const starBadge = new THREE.Mesh(
         this.sharedStarGeo,
@@ -229,7 +241,9 @@ export class CreatureManager {
     firePositions: Array<{ x: number; z: number }>,
     isNight: boolean,
     onAttackPlayer: (c: ActiveCreature, damage: number) => void,
-    isAuthority = true
+    isAuthority = true,
+    allowWildSpawns = true,
+    flatGroundY: number | null = null
   ): void {
     if (!isAuthority) {
       // Smoothly interpolate Host-synced network puppets
@@ -252,7 +266,7 @@ export class CreatureManager {
 
     // Spawn creatures from active detail zones
     this.spawnSyncAccum += dt;
-    if (this.spawnSyncAccum >= 1.5) {
+    if (allowWildSpawns && this.spawnSyncAccum >= 1.5) {
       this.spawnSyncAccum = 0;
       for (const chunk of this.streamer.getAllDetailChunks()) {
         if (!chunk.placements) continue;
@@ -375,7 +389,7 @@ export class CreatureManager {
                 c.wanderTarget.z = c.homePos.z + Math.sin(ang) * 7;
               }
             }
-            this.steerToward(c, c.wanderTarget.x, c.wanderTarget.z, c.def.speed * 0.35, dt, runPerception || distPlayerSq < 1225);
+            this.steerToward(c, c.wanderTarget.x, c.wanderTarget.z, c.def.speed * 0.35, dt, runPerception || distPlayerSq < 1225, flatGroundY);
           }
           break;
 
@@ -391,7 +405,7 @@ export class CreatureManager {
           } else if (dist <= attackRange && c.attackCooldown <= 0) {
             this.transitionState(c, AIState.Telegraph);
           } else if (c.bb.lastKnownPos) {
-            this.steerToward(c, c.bb.lastKnownPos.x, c.bb.lastKnownPos.z, c.def.speed, dt);
+            this.steerToward(c, c.bb.lastKnownPos.x, c.bb.lastKnownPos.z, c.def.speed, dt, true, flatGroundY);
           }
           break;
 
@@ -426,7 +440,9 @@ export class CreatureManager {
             c.pos.x + (fx / fl) * 14,
             c.pos.z + (fz / fl) * 14,
             c.def.speed * 1.15,
-            dt
+            dt,
+            true,
+            flatGroundY
           );
           if (dist > c.def.giveUpRange + 4 && !nearFire) {
             this.transitionState(c, AIState.Idle);
@@ -474,7 +490,8 @@ export class CreatureManager {
     tz: number,
     speed: number,
     dt: number,
-    snapHeight = true
+    snapHeight = true,
+    flatGroundY: number | null = null
   ): void {
     const dx = tx - c.pos.x;
     const dz = tz - c.pos.z;
@@ -488,7 +505,7 @@ export class CreatureManager {
     c.pos.z += nz * speed * dt;
 
     if (snapHeight) {
-      c.pos.y = c.def.biome === 5 ? 0 : this.streamer.sampler.sampleHeightOnly(c.pos.x, c.pos.z);
+      c.pos.y = flatGroundY !== null ? flatGroundY : c.def.biome === 5 ? 0 : this.streamer.sampler.sampleHeightOnly(c.pos.x, c.pos.z);
     }
     c.yawRad = Math.atan2(-nx, -nz);
   }

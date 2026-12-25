@@ -2,7 +2,7 @@
 import * as THREE from "three/webgpu";
 import { splitmix32 } from "../shared/prng";
 
-const TEX_SIZE = 128;
+const TEX_SIZE = 256;
 
 function hexToRgb(hex: number): [number, number, number] {
   return [(hex >> 16) & 255, (hex >> 8) & 255, hex & 255];
@@ -183,13 +183,18 @@ export function createGameTextureSet(): GameTextureSet {
   const biomeArray = new THREE.DataArrayTexture(buffer, TEX_SIZE, TEX_SIZE, layers);
   biomeArray.format = THREE.RGBAFormat;
   biomeArray.type = THREE.UnsignedByteType;
-  biomeArray.magFilter = THREE.NearestFilter;
-  biomeArray.minFilter = THREE.NearestFilter;
-  biomeArray.generateMipmaps = false;
+  biomeArray.magFilter = THREE.LinearFilter;
+  biomeArray.minFilter = THREE.LinearMipmapLinearFilter;
+  biomeArray.generateMipmaps = true;
   biomeArray.wrapS = THREE.RepeatWrapping;
   biomeArray.wrapT = THREE.RepeatWrapping;
   biomeArray.colorSpace = THREE.SRGBColorSpace;
   biomeArray.needsUpdate = true;
+
+  // Hydrate biome layers from Godot's photo-scanned PBR terrain PNGs (async, zero stall at boot)
+  if (typeof window !== "undefined" && typeof Image !== "undefined" && typeof document !== "undefined") {
+    hydrateTerrainArrayFromPngs(biomeArray, buffer, layerBytes);
+  }
 
   return {
     biomeArray,
@@ -200,4 +205,60 @@ export function createGameTextureSet(): GameTextureSet {
     smokeTex: makeSoftSmokeTexture(),
     sailTex: makePixelTexture(205, 0xf2e4cc, 0x9c2824, "sail"),
   };
+}
+
+function hydrateTerrainArrayFromPngs(
+  biomeArray: THREE.DataArrayTexture,
+  buffer: Uint8Array,
+  layerBytes: number
+): void {
+  // Maps each biome DataArrayTexture slice to Godot's photo-scanned Poly Haven terrain PNG + biome tint
+  const layerSources: Array<{
+    file: string;
+    tint: [number, number, number];
+  }> = [
+    { file: "grass_albedo.png", tint: [1.0, 1.04, 0.94] },      // 0: Meadows
+    { file: "forest_albedo.png", tint: [0.88, 0.96, 0.84] },    // 1: Black Forest
+    { file: "forest_albedo.png", tint: [0.58, 0.64, 0.46] },    // 2: Swamp
+    { file: "snow_albedo.png", tint: [1.0, 1.02, 1.06] },       // 3: Mountain snow
+    { file: "grass_albedo.png", tint: [1.26, 1.06, 0.62] },     // 4: Plains golden grass
+    { file: "path_albedo.png", tint: [1.18, 1.08, 0.84] },      // 5: Shoreline sand
+    { file: "forest_albedo.png", tint: [0.76, 0.72, 1.05] },    // 6: Mistlands
+    { file: "rock_albedo.png", tint: [0.52, 0.34, 0.30] },      // 7: Ashlands
+    { file: "snow_albedo.png", tint: [0.84, 0.96, 1.12] },      // 8: Deep North ice-snow
+    { file: "rock_albedo.png", tint: [0.95, 0.96, 1.0] },       // 9: Steep cliff rock
+    { file: "path_albedo.png", tint: [0.96, 0.90, 0.82] },      // 10: Hoe dirt path
+    { file: "rock_albedo.png", tint: [1.05, 1.05, 1.06] },      // 11: Stone plaza
+  ];
+
+  const uniqueFiles = [...new Set(layerSources.map((s) => s.file))];
+  const canvas = document.createElement("canvas");
+  canvas.width = TEX_SIZE;
+  canvas.height = TEX_SIZE;
+  const ctx = canvas.getContext("2d", { willReadFrequently: true });
+  if (!ctx) return;
+
+  for (const file of uniqueFiles) {
+    const img = new Image();
+    img.crossOrigin = "anonymous";
+    img.onload = () => {
+      ctx.clearRect(0, 0, TEX_SIZE, TEX_SIZE);
+      ctx.drawImage(img, 0, 0, TEX_SIZE, TEX_SIZE);
+      const src = ctx.getImageData(0, 0, TEX_SIZE, TEX_SIZE).data;
+      for (let layerIdx = 0; layerIdx < layerSources.length; layerIdx++) {
+        const spec = layerSources[layerIdx];
+        if (spec.file !== file) continue;
+        const [tr, tg, tb] = spec.tint;
+        const baseOff = layerIdx * layerBytes;
+        for (let p = 0; p < layerBytes; p += 4) {
+          buffer[baseOff + p] = Math.min(255, Math.round(src[p] * tr));
+          buffer[baseOff + p + 1] = Math.min(255, Math.round(src[p + 1] * tg));
+          buffer[baseOff + p + 2] = Math.min(255, Math.round(src[p + 2] * tb));
+          buffer[baseOff + p + 3] = 255;
+        }
+      }
+      biomeArray.needsUpdate = true;
+    };
+    img.src = `./assets/textures/terrain/${file}`;
+  }
 }

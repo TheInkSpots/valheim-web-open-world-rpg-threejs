@@ -126,7 +126,8 @@ export class BossSystem {
   public stepBoss(
     dt: number,
     playerPos: { x: number; y: number; z: number },
-    onBossAttack: (boss: ActiveBoss, dmg: number) => void
+    onBossAttack: (boss: ActiveBoss, dmg: number) => void,
+    flatGroundY: number | null = null
   ): void {
     const b = this.activeBoss;
     if (!b) return;
@@ -146,8 +147,7 @@ export class BossSystem {
       const speed = 5.4;
       b.pos.x += (dx / dist) * speed * dt;
       b.pos.z += (dz / dist) * speed * dt;
-      const [gy] = this.streamer.sampler.sampleBiomeAndHeight(b.pos.x, b.pos.z);
-      b.pos.y = gy;
+      b.pos.y = flatGroundY !== null ? flatGroundY : this.streamer.sampler.sampleHeightOnly(b.pos.x, b.pos.z);
     }
 
     b.attackTimer -= dt;

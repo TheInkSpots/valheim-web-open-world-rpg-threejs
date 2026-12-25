@@ -37,6 +37,7 @@ export type ActiveModal =
   | "chest"
   | "players"
   | "saga"
+  | "gm_console"
   | "pause";
 
 export interface RemotePlayerHudInfo {
@@ -52,8 +53,11 @@ export interface RemotePlayerHudInfo {
 
 export interface HudCallbacks {
   onStartSolo: (name: string, seed: string, loadExisting: boolean) => Promise<void>;
+  onStartGmMap?: () => Promise<void>;
   onHostOnline: (name: string, seed: string, wsUrl?: string, roomCode?: string) => Promise<string>;
   onJoinOnline: (name: string, roomCode: string, wsUrl?: string) => Promise<void>;
+  onQuickCoop?: (name: string, seed: string, roomCode: string, wsUrl?: string) => Promise<string>;
+  onExitToMenu?: () => Promise<void>;
   onImportVWeb: (file: File) => Promise<void>;
   onExportVWeb: () => void;
   onSaveNow: () => Promise<void>;
@@ -68,11 +72,21 @@ export interface HudCallbacks {
   onChestWithdraw: (chest: ChestContainerState, chestIdx: number) => void;
   onOpenPlayersBoard: () => void;
   onOpenSagaJournal: () => void;
+  onOpenGmConsole?: () => void;
+  onExecuteGmCommand?: (cmd: string) => string;
   onSendChat: (text: string) => void;
   onModalChanged: (modal: ActiveModal) => void;
   onPixelRatioChange: (cap: number) => void;
   onShakeStrengthChange: (val: number) => void;
   onReduceFlashChange: (val: boolean) => void;
+  onGetMapMetadata?: () => {
+    worldSeed: string;
+    altars: Array<{ bossIndex: number; name: string; x: number; z: number; discovered: boolean }>;
+    bedsAndPortals: Array<{ id: string; x: number; z: number }>;
+    lastDeath: { x: number; z: number } | null;
+  };
+  onGetSelectedBuildId?: () => string;
+  onIsNoCost?: () => boolean;
 }
 
 export class HudAndMenus {
@@ -80,11 +94,17 @@ export class HudAndMenus {
   private toastList: Array<{ id: number; text: string; ttl: number }> = [];
   private nextToastId = 1;
   private controlsHelpVisible = true;
-  private selectedBuildCategory: BuildCategory = "Misc";
+  private selectedBuildCategory: BuildCategory | "All" = "All";
   private activeChest: ChestContainerState | null = null;
   private exploredZones = new Set<string>();
   private mapPins: MapPin[] = [];
-  private mapZoom = 0.28; // px per meter
+  private mapZoomIndex = 0; // 1x, 2x, 4x, 8x, 16x matching Godot WorldMapOverlay
+  private mapCenterWorld = { x: 0, z: 0 };
+  private hasSavedWorld = false;
+  private menuMuted = false;
+  private gmLogs: string[] = [
+    "Valheim GM Console ready. Type 'help' for commands (god, nocost, give, spawn, tp, heal, time, skip_queues).",
+  ];
 
   // Root containers
   private hudEl!: HTMLDivElement;
@@ -208,6 +228,7 @@ export class HudAndMenus {
   }
 
   public setHasSavedWorld(hasSave: boolean): void {
+    this.hasSavedWorld = hasSave;
     if (this.activeModal === "title") {
       this.renderTitleModal(hasSave);
     }
@@ -497,9 +518,11 @@ export class HudAndMenus {
     }
 
     this.modalEl.classList.remove("hidden");
+    this.modalEl.style.background = modal === "title" ? "rgba(5, 8, 13, 0.14)" : "";
+    this.modalEl.style.backdropFilter = modal === "title" ? "none" : "";
     if (modal === "title") {
       this.hudEl.classList.add("hidden");
-      this.renderTitleModal(false);
+      this.renderTitleModal(this.hasSavedWorld);
     } else {
       this.hudEl.classList.remove("hidden");
       if (modal === "inventory" && player && stations) {
@@ -512,6 +535,8 @@ export class HudAndMenus {
         this.renderChestModal(player, this.activeChest);
       } else if (modal === "players" && player) {
         this.renderPlayersBoardModal(player, playersList || this.latestRemotePlayers, roomCode || "", worldSeed || "");
+      } else if (modal === "gm_console") {
+        this.renderGmConsoleModal();
       } else if (modal === "pause") {
         this.renderPauseModal(roomCode || "", connectedPeers || 0);
       }
@@ -519,49 +544,88 @@ export class HudAndMenus {
   }
 
   private renderTitleModal(hasSave: boolean): void {
+    this.modalEl.style.background = "rgba(5, 8, 13, 0.14)";
+    this.modalEl.style.backdropFilter = "none";
     const defaultWs = defaultSignalingUrl();
     const urlParams =
       typeof window !== "undefined" ? new URLSearchParams(window.location.search) : null;
+    const hasWsParam = Boolean(urlParams?.get("ws"));
     const prefillRoom = (urlParams?.get("room") || DEFAULT_ROOM_CODE).toUpperCase();
 
     this.modalEl.innerHTML = `
-      <div class="panel title-panel">
-        <h1>VALHEIM WEB EDITION</h1>
-        <p style="color:var(--text-muted);margin-top:0">
-          Open-world Norse survival, 3D WebGPU/WebGL2 world, sailing &amp; cross-engine Godot/Three.js WebRTC P2P co-op.
-        </p>
-        <div class="grid-2" style="margin-bottom:12px">
-          <label style="display:flex;flex-direction:column;gap:4px;font-size:14px">
-            Viking Name
-            <input id="lobby-name" class="input-field" value="Ragnar" maxlength="24" />
-          </label>
-          <label style="display:flex;flex-direction:column;gap:4px;font-size:14px">
-            World Seed
-            <div style="display:flex;gap:6px">
-              <input id="lobby-seed" class="input-field" value="MIDGARD" style="flex:1" />
-              <button id="btn-rand-seed" class="btn" type="button">🎲</button>
+      <div style="position:fixed;inset:0;pointer-events:none">
+        <!-- Top-right version & audio bar (matches Godot MainMenu) -->
+        <div style="position:absolute;top:14px;right:18px;display:flex;align-items:center;gap:8px;pointer-events:auto">
+          <span style="font-size:12px;color:#d6ccb5;opacity:0.9;text-shadow:0 1px 3px #000">v8.0 WebGPU</span>
+          <button id="btn-menu-mute" class="btn" style="padding:4px 10px;font-size:12px">Audio: ${this.menuMuted ? "OFF" : "ON"}</button>
+        </div>
+
+        <!-- Left-aligned Valheim obsidian-gold menu card (matches Godot MainMenu) -->
+        <div class="panel" style="position:absolute;top:40px;left:32px;width:min(330px, 88vw);background:rgba(14,18,24,0.84);border:2px solid rgba(188,142,80,0.92);pointer-events:auto;padding:18px">
+          <h1 style="margin:0 0 2px;font-size:30px;letter-spacing:2px;color:#f5cf75;text-shadow:0 2px 6px rgba(0,0,0,0.8)">VALHEIM</h1>
+          <div style="font-size:11px;letter-spacing:1.2px;color:#d4cbb8;margin-bottom:10px">WEB EDITION | NORSE SURVIVAL RPG</div>
+          <hr style="border:none;border-top:1px solid rgba(188,142,80,0.35);margin:8px 0 12px" />
+          <div style="display:flex;flex-direction:column;gap:8px">
+            ${
+              hasSave
+                ? `<button id="btn-continue-save" class="btn" style="text-align:left;color:#def5cc">CONTINUE (Saved World)</button>`
+                : `<button class="btn" disabled style="text-align:left;opacity:0.48">CONTINUE (No Save)</button>`
+            }
+            <button id="btn-play-solo" class="btn btn-primary" style="text-align:left">PLAY WORLDS (Solo)</button>
+            <div style="display:flex;gap:6px;align-items:center;padding:6px 8px;background:rgba(0,0,0,0.28);border:1px solid rgba(188,142,80,0.35);border-radius:4px">
+              <span style="font-size:11px;color:#c2b59f;white-space:nowrap">Seed:</span>
+              <input id="lobby-seed" class="input-field" value="MIDGARD" style="flex:1;padding:4px 6px;font-size:12px" />
+              <button id="btn-rand-seed" class="btn" type="button" style="padding:3px 7px;font-size:12px" title="Random Seed">🎲</button>
             </div>
-          </label>
+            <button id="btn-menu-settings" class="btn" style="text-align:left">SETTINGS</button>
+            <button id="btn-gm-test-map" class="btn" style="text-align:left;color:#fad175;border-color:#9e7b3c">GM TEST MAP</button>
+            <label class="btn" style="display:flex;align-items:center;cursor:pointer;font-size:13px">
+              IMPORT .VWEB SAVE
+              <input id="input-import-vweb" type="file" accept=".vweb,.json" style="display:none" />
+            </label>
+          </div>
+          <div id="menu-settings-drawer" class="hidden" style="margin-top:10px;padding-top:10px;border-top:1px solid rgba(188,142,80,0.35);display:flex;flex-direction:column;gap:6px;font-size:12px">
+            <label style="display:flex;justify-content:space-between;align-items:center">
+              <span>Master Volume</span>
+              <input id="menu-vol-master" type="range" min="0" max="1" step="0.05" value="${this.audio.getBusVolume("Master")}" />
+            </label>
+            <label style="display:flex;justify-content:space-between;align-items:center">
+              <span>Resolution DPR</span>
+              <select id="menu-sel-dpr" class="input-field" style="padding:2px 6px;font-size:12px">
+                <option value="1.0">1.0x</option>
+                <option value="1.5" selected>1.5x</option>
+                <option value="2.0">2.0x</option>
+              </select>
+            </label>
+          </div>
         </div>
-        <div style="margin-bottom:14px">
-          <label style="display:flex;flex-direction:column;gap:4px;font-size:13px;color:var(--text-muted)">
-            Co-op Signaling URL (shared with Godot Web Edition: wss://valheim.298787.xyz or ws://127.0.0.1:8012)
-            <input id="lobby-ws-url" class="input-field" value="${defaultWs}" placeholder="wss://valheim.298787.xyz" />
-          </label>
-        </div>
-        <div style="display:flex;flex-wrap:wrap;gap:10px;margin-bottom:16px">
-          <button id="btn-play-solo" class="btn btn-primary">Enter Tenth World (Solo)</button>
-          ${hasSave ? '<button id="btn-continue-save" class="btn">Continue Saved World</button>' : ""}
-          <button id="btn-host-coop" class="btn">Host Online Co-op (WebRTC)</button>
-          <label class="btn" style="display:inline-flex;align-items:center;cursor:pointer">
-            Import .vweb
-            <input id="input-import-vweb" type="file" accept=".vweb,.json" style="display:none" />
-          </label>
-        </div>
-        <div style="border-top:1px solid var(--border-iron);padding-top:12px;display:flex;gap:8px;align-items:center;flex-wrap:wrap">
-          <input id="lobby-room-code" class="input-field" value="${prefillRoom}" placeholder="Room Code (e.g. MIDGARD)" style="width:240px;text-transform:uppercase" />
-          <button id="btn-join-coop" class="btn">Join Co-op Room</button>
-          <span id="lobby-status" style="font-size:13px;color:var(--accent-gold)"></span>
+
+        <!-- Bottom-right Quick Co-op (WebRTC P2P) card (matches Godot MainMenu) -->
+        <div class="panel" style="position:absolute;bottom:20px;right:24px;width:min(436px, 92vw);background:rgba(14,18,26,0.88);border:2px solid rgba(188,142,80,0.9);pointer-events:auto;padding:12px 14px">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
+            <strong style="font-size:12px;color:#f3cf75;letter-spacing:0.6px">QUICK CO-OP (WebRTC P2P / Godot Compatible)</strong>
+            <label style="font-size:11px;color:#c2b59f;display:flex;align-items:center;gap:4px;cursor:pointer">
+              <input id="chk-custom-url" type="checkbox" ${hasWsParam ? "checked" : ""} /> Custom Server URL
+            </label>
+          </div>
+          <div style="display:flex;flex-direction:column;gap:6px">
+            <input id="lobby-name" class="input-field" value="Ragnar" maxlength="24" placeholder="Your Name (empty = random Viking)" style="padding:6px 8px;font-size:13px" />
+            <div id="custom-url-row" class="${hasWsParam ? "" : "hidden"}">
+              <input id="lobby-ws-url" class="input-field" value="${defaultWs}" placeholder="wss://valheim.298787.xyz" style="width:100%;padding:5px 8px;font-size:12px" />
+            </div>
+            <div style="display:flex;gap:6px">
+              <input id="lobby-room-code" class="input-field" value="${prefillRoom}" placeholder="Room Code (e.g. MIDGARD)" style="flex:1;padding:6px 8px;font-size:13px;text-transform:uppercase" />
+              <button id="btn-rand-room" class="btn" type="button" style="padding:4px 10px;font-size:12px">Rnd</button>
+            </div>
+            <div style="display:flex;gap:6px">
+              <button id="btn-quick-coop" class="btn btn-primary" style="flex:1;font-size:13px">Quick Co-op</button>
+              <button id="btn-host-coop" class="btn" style="padding:6px 12px;font-size:13px">Host</button>
+              <button id="btn-join-coop" class="btn" style="padding:6px 12px;font-size:13px">Join</button>
+            </div>
+            <div id="lobby-status" style="font-size:11px;color:#d6c9b0;min-height:15px">
+              ${hasWsParam ? "Tunnel URL loaded from ?ws= parameter. Ready to connect." : `Shared signaling: ${defaultWs} — Godot &amp; Three.js cross-play ready.`}
+            </div>
+          </div>
         </div>
       </div>
     `;
@@ -570,22 +634,78 @@ export class HudAndMenus {
     const seedInput = this.modalEl.querySelector("#lobby-seed") as HTMLInputElement;
     const wsInput = this.modalEl.querySelector("#lobby-ws-url") as HTMLInputElement;
     const codeInput = this.modalEl.querySelector("#lobby-room-code") as HTMLInputElement;
-    const statusEl = this.modalEl.querySelector("#lobby-status") as HTMLSpanElement;
+    const statusEl = this.modalEl.querySelector("#lobby-status") as HTMLDivElement;
+
+    this.modalEl.querySelector("#btn-menu-mute")?.addEventListener("click", (e) => {
+      this.menuMuted = !this.menuMuted;
+      this.audio.setBusVolume("Master", this.menuMuted ? 0 : 0.75);
+      (e.currentTarget as HTMLButtonElement).textContent = `Audio: ${this.menuMuted ? "OFF" : "ON"}`;
+    });
+
+    this.modalEl.querySelector("#btn-menu-settings")?.addEventListener("click", () => {
+      this.modalEl.querySelector("#menu-settings-drawer")?.classList.toggle("hidden");
+    });
+    this.modalEl.querySelector("#menu-vol-master")?.addEventListener("input", (e) => {
+      this.audio.setBusVolume("Master", Number((e.target as HTMLInputElement).value));
+    });
+    this.modalEl.querySelector("#menu-sel-dpr")?.addEventListener("change", (e) => {
+      this.cb.onPixelRatioChange(Number((e.target as HTMLSelectElement).value));
+    });
+
+    this.modalEl.querySelector("#chk-custom-url")?.addEventListener("change", (e) => {
+      const checked = (e.target as HTMLInputElement).checked;
+      this.modalEl.querySelector("#custom-url-row")?.classList.toggle("hidden", !checked);
+    });
 
     this.modalEl.querySelector("#btn-rand-seed")?.addEventListener("click", () => {
-      seedInput.value = `ODIN${Math.floor(100 + Math.random() * 899)}`;
+      seedInput.value = `ODIN-${Math.floor(100 + Math.random() * 899)}`;
+    });
+
+    this.modalEl.querySelector("#btn-rand-room")?.addEventListener("click", () => {
+      const pref = ["ODIN", "THOR", "FREYA", "VALK", "TYR"];
+      codeInput.value = `${pref[Math.floor(Math.random() * pref.length)]}-${Math.floor(100 + Math.random() * 899)}`;
     });
 
     this.modalEl.querySelector("#btn-play-solo")?.addEventListener("click", async () => {
       this.audio.ensureStarted();
       this.audio.playSfx("ui");
-      await this.cb.onStartSolo(nameInput.value || "Viking", seedInput.value || "VALHEIM", false);
+      await this.cb.onStartSolo(nameInput.value || "Viking", seedInput.value || "MIDGARD", false);
     });
 
     this.modalEl.querySelector("#btn-continue-save")?.addEventListener("click", async () => {
       this.audio.ensureStarted();
       this.audio.playSfx("ui");
-      await this.cb.onStartSolo(nameInput.value || "Viking", seedInput.value || "VALHEIM", true);
+      await this.cb.onStartSolo(nameInput.value || "Viking", seedInput.value || "MIDGARD", true);
+    });
+
+    this.modalEl.querySelector("#btn-gm-test-map")?.addEventListener("click", async () => {
+      this.audio.ensureStarted();
+      this.audio.playSfx("ui");
+      await this.cb.onStartGmMap?.();
+    });
+
+    this.modalEl.querySelector("#btn-quick-coop")?.addEventListener("click", async () => {
+      this.audio.ensureStarted();
+      const wsUrl = normalizeSignalingUrl(wsInput.value || defaultWs);
+      wsInput.value = wsUrl;
+      saveSignalingUrl(wsUrl);
+      const roomCode = (codeInput.value.trim() || DEFAULT_ROOM_CODE).toUpperCase();
+      statusEl.textContent = `Connecting to ${roomCode}...`;
+      try {
+        if (this.cb.onQuickCoop) {
+          const code = await this.cb.onQuickCoop(
+            nameInput.value || `Viking_${Math.floor(1000 + Math.random() * 8999)}`,
+            seedInput.value || "MIDGARD",
+            roomCode,
+            wsUrl
+          );
+          statusEl.textContent = `Room: ${code}`;
+        } else {
+          await this.cb.onHostOnline(nameInput.value || "Viking", seedInput.value || "MIDGARD", wsUrl, roomCode);
+        }
+      } catch (err) {
+        statusEl.textContent = String((err as Error).message);
+      }
     });
 
     this.modalEl.querySelector("#btn-host-coop")?.addEventListener("click", async () => {
@@ -731,49 +851,83 @@ export class HudAndMenus {
   }
 
   private renderBuildModal(player: PlayerController): void {
-    const categories: BuildCategory[] = ["Misc", "Crafting", "Building", "Furniture", "Ships"];
+    const categories: Array<{ id: BuildCategory | "All"; label: string }> = [
+      { id: "All", label: "All" },
+      { id: "Building", label: "Structure" },
+      { id: "Crafting", label: "Crafting" },
+      { id: "Furniture", label: "Furniture" },
+      { id: "Ships", label: "Ships" },
+      { id: "Misc", label: "Misc" },
+    ];
+    const noCost = Boolean(this.cb.onIsNoCost?.());
+    const selId = this.cb.onGetSelectedBuildId?.() || "";
+    const selPiece = BUILD_PIECES.find((x) => x.id === selId);
+
     const tabsHtml = categories
       .map(
         (c) =>
-          `<button class="btn ${this.selectedBuildCategory === c ? "btn-primary" : ""}" data-cat="${c}">${c}</button>`
+          `<button class="btn ${this.selectedBuildCategory === c.id ? "btn-primary" : ""}" data-cat="${c.id}" style="padding:5px 12px;font-size:13px">${c.label}</button>`
       )
       .join("");
 
-    const pieces = BUILD_PIECES.filter((p) => p.category === this.selectedBuildCategory);
+    const pieces =
+      this.selectedBuildCategory === "All"
+        ? BUILD_PIECES
+        : BUILD_PIECES.filter((p) => p.category === this.selectedBuildCategory);
+
     const cardsHtml = pieces
       .map((p) => {
-        const canAfford = Object.entries(p.cost).every(
-          ([k, n]) => player.inventory.countItem(k) >= n
-        );
-        const costText = Object.entries(p.cost)
-          .map(([k, n]) => `${ITEMS[k]?.name || k}: ${n}`)
-          .join(", ");
+        const isSel = p.id === selId;
+        const canAfford =
+          noCost ||
+          Object.entries(p.cost).every(([k, n]) => player.inventory.countItem(k) >= n);
+        const stationLabel = p.requiresStation
+          ? p.requiresStation.replace(/_/g, " ").replace(/\b\w/g, (m) => m.toUpperCase())
+          : "Free";
+        const costPills = Object.entries(p.cost)
+          .map(([k, n]) => {
+            const ok = noCost || player.inventory.countItem(k) >= n;
+            const matDef = ITEMS[k];
+            const iconHtml = matDef?.iconUrl
+              ? `<img src="${matDef.iconUrl}" alt="" style="width:14px;height:14px;object-fit:contain;image-rendering:pixelated" onerror="this.style.display='none'" />`
+              : `<span>${matDef?.icon || ""}</span>`;
+            return `<span style="display:inline-flex;align-items:center;gap:2px;font-size:11px;color:${ok ? "#8ef099" : "#f57061"}">${iconHtml}x${n}</span>`;
+          })
+          .join("");
         const iconImg = p.iconUrl
-          ? `<img src="${p.iconUrl}" alt="" style="width:42px;height:42px;object-fit:contain;margin-bottom:4px" onerror="this.style.display='none'" />`
+          ? `<img src="${p.iconUrl}" alt="" style="width:46px;height:46px;object-fit:contain;image-rendering:pixelated;flex-shrink:0" onerror="this.style.display='none'" />`
           : "";
-        return `<button class="build-card" data-piece="${p.id}" style="opacity:${canAfford ? 1 : 0.6};display:flex;flex-direction:column;align-items:center;text-align:center">
-          ${iconImg}
-          <div style="font-weight:700">${p.name}</div>
-          <div style="font-size:12px;color:${canAfford ? "#b2e39a" : "#e3948a"}">${costText}</div>
+        return `<button class="build-card" data-piece="${p.id}" style="opacity:${canAfford ? 1 : 0.72};border:${isSel ? "2px solid #fad157" : "1px solid rgba(138,104,64,0.75)"};background:${isSel ? "rgba(52,38,22,0.96)" : "rgba(26,20,15,0.92)"};display:flex;flex-direction:column;gap:6px;padding:8px;text-align:left">
+          <div style="display:flex;align-items:center;gap:8px;width:100%">
+            ${iconImg}
+            <div style="min-width:0;flex:1">
+              <div style="font-weight:700;font-size:12px;color:${isSel ? "#fcebc7" : "#f0e6d6"};line-height:1.2">${this.escapeHtml(p.name)}</div>
+              <div style="font-size:10px;color:#b2a88f;margin-top:2px">${stationLabel}</div>
+            </div>
+          </div>
+          <div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center">${costPills}</div>
         </button>`;
       })
       .join("");
 
     this.modalEl.innerHTML = `
-      <div class="panel" style="width:min(740px, 92vw)">
-        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">
-          <h2>Hammer Construction Blueprints</h2>
+      <div class="panel" style="width:min(880px, 94vw);max-height:86vh;display:flex;flex-direction:column">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:8px">
+          <div>
+            <h2 style="margin:0;color:#f5d68a">Hammer Construction (${pieces.length})</h2>
+            <div style="font-size:12px;color:#c9beaa">Selected: <strong>${selPiece ? this.escapeHtml(selPiece.name) : "None"}</strong>${noCost ? " • <span style='color:#8ef099'>GM No-Cost Active</span>" : ""} • [Q/R] Rotate • [LClick] Place • [X] Dismantle</div>
+          </div>
           <button id="btn-close-build" class="btn">Close [B]</button>
         </div>
-        <div style="display:flex;gap:8px;margin-bottom:12px;flex-wrap:wrap">${tabsHtml}</div>
-        <div class="build-menu-grid">${cardsHtml}</div>
+        <div style="display:flex;gap:6px;margin-bottom:10px;flex-wrap:wrap">${tabsHtml}</div>
+        <div style="display:grid;grid-template-columns:repeat(auto-fill, minmax(192px, 1fr));gap:8px;overflow:auto;padding-right:4px;max-height:62vh">${cardsHtml}</div>
       </div>
     `;
 
     this.modalEl.querySelector("#btn-close-build")?.addEventListener("click", () => this.setModal("none"));
     this.modalEl.querySelectorAll<HTMLButtonElement>("[data-cat]").forEach((btn) => {
       btn.addEventListener("click", () => {
-        this.selectedBuildCategory = btn.dataset.cat as BuildCategory;
+        this.selectedBuildCategory = btn.dataset.cat as BuildCategory | "All";
         this.renderBuildModal(player);
       });
     });
@@ -789,101 +943,343 @@ export class HudAndMenus {
   }
 
   private renderMapModal(player: PlayerController, sampler: WorldSampler): void {
-    this.modalEl.innerHTML = `
-      <div class="panel" style="width:min(700px, 94vw)">
-        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">
-          <h2>World Map &amp; Exploration</h2>
-          <div style="display:flex;gap:6px">
-            <button id="btn-map-in" class="btn">+</button>
-            <button id="btn-map-out" class="btn">-</button>
-            <button id="btn-close-map" class="btn">Close [M]</button>
-          </div>
-        </div>
-        <canvas id="world-map-canvas" width="620" height="440" style="width:100%;border:2px solid var(--border-gold);background:#0c141c;cursor:crosshair"></canvas>
-        <div style="margin-top:8px;font-size:13px;color:var(--text-muted)">
-          Click map to place a custom waypoint pin. Golden circles = Boss Altars revealed by Vegvisir stones.
-        </div>
-      </div>
-    `;
-    const canvas = this.modalEl.querySelector("#world-map-canvas") as HTMLCanvasElement;
-    const ctx = canvas.getContext("2d")!;
+    // Topographic 10km disc World Map matching Godot WorldMapOverlay (1x-16x zoom, drag-pan, hillshading, contours, snow hills)
+    const ZOOM_LEVELS = [1, 2, 4, 8, 16];
+    const MAP_TEX_SIZE = 200;
+    const MAP_WORLD_SPAN = 10000;
     const px = player.meshGroup.position.x;
     const pz = player.meshGroup.position.z;
+    if (this.mapZoomIndex > 0) {
+      this.mapCenterWorld = { x: px, z: pz };
+    }
+
+    const biomeLegend = [
+      { id: BiomeId.Meadows, name: "Meadows", color: "#5a8c42" },
+      { id: BiomeId.BlackForest, name: "Black Forest", color: "#2e4d29" },
+      { id: BiomeId.Swamp, name: "Swamp", color: "#40452e" },
+      { id: BiomeId.Mountain, name: "Mountains", color: "#dde7f0" },
+      { id: BiomeId.Plains, name: "Plains", color: "#b39947" },
+      { id: BiomeId.Mistlands, name: "Mistlands", color: "#4d4c6e" },
+      { id: BiomeId.Ashlands, name: "Ashlands", color: "#6b281c" },
+      { id: BiomeId.DeepNorth, name: "Deep North", color: "#a6d2eb" },
+    ]
+      .map(
+        (b) =>
+          `<span style="display:inline-flex;align-items:center;gap:4px;font-size:11px;color:#d6ccb8"><span style="width:9px;height:9px;background:${b.color};border:1px solid rgba(255,255,255,0.3);display:inline-block"></span>${b.name}</span>`
+      )
+      .join("");
+
+    this.modalEl.innerHTML = `
+      <div class="panel" style="width:min(640px, 94vw);padding:12px 14px">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;margin-bottom:8px;flex-wrap:wrap">
+          <h2 style="margin:0;font-size:17px;color:#f5d68a">World Map — Midgard</h2>
+          <div style="display:flex;gap:5px;align-items:center">
+            <button id="btn-map-out" class="btn" style="padding:3px 10px">-</button>
+            <span id="map-zoom-label" style="min-width:34px;text-align:center;font-size:13px;font-weight:700">${ZOOM_LEVELS[this.mapZoomIndex]}x</span>
+            <button id="btn-map-in" class="btn" style="padding:3px 10px">+</button>
+            <button id="btn-map-center" class="btn" style="padding:4px 10px;font-size:12px">Center</button>
+            <button id="btn-close-map" class="btn" style="padding:4px 10px;font-size:12px">Close [M]</button>
+          </div>
+        </div>
+        <div style="display:flex;justify-content:center">
+          <canvas id="world-map-canvas" width="480" height="480" style="width:min(480px, 86vw);height:min(480px, 60vh);border:2px solid var(--border-gold);background:#0c141c;cursor:grab;image-rendering:pixelated"></canvas>
+        </div>
+        <div style="display:flex;flex-wrap:wrap;justify-content:center;gap:8px;margin-top:8px">${biomeLegend}</div>
+        <div id="map-footer-info" style="margin-top:6px;text-align:center;font-size:12px;color:#e5dbc4"></div>
+      </div>
+    `;
+
+    const canvas = this.modalEl.querySelector("#world-map-canvas") as HTMLCanvasElement;
+    const ctx = canvas.getContext("2d")!;
+    const zoomLbl = this.modalEl.querySelector("#map-zoom-label") as HTMLSpanElement;
+    const footerEl = this.modalEl.querySelector("#map-footer-info") as HTMLDivElement;
+
+    const off = document.createElement("canvas");
+    off.width = MAP_TEX_SIZE;
+    off.height = MAP_TEX_SIZE;
+    const offCtx = off.getContext("2d")!;
+    const imgData = offCtx.createImageData(MAP_TEX_SIZE, MAP_TEX_SIZE);
+    const heights = new Float32Array(MAP_TEX_SIZE * MAP_TEX_SIZE);
+    const sampleBuf: [number, BiomeId] = [0, BiomeId.Meadows];
+
+    const biomeRgb = (b: BiomeId): [number, number, number] => {
+      switch (b) {
+        case BiomeId.Meadows: return [90, 140, 66];
+        case BiomeId.BlackForest: return [46, 77, 41];
+        case BiomeId.Swamp: return [64, 69, 46];
+        case BiomeId.Mountain: return [224, 234, 245];
+        case BiomeId.Plains: return [179, 153, 71];
+        case BiomeId.Mistlands: return [77, 76, 110];
+        case BiomeId.Ashlands: return [107, 40, 28];
+        case BiomeId.DeepNorth: return [166, 210, 235];
+        default: return [40, 96, 144];
+      }
+    };
+
+    const clampCenter = () => {
+      const halfSpan = MAP_WORLD_SPAN / ZOOM_LEVELS[this.mapZoomIndex];
+      const limit = Math.max(0, MAP_WORLD_SPAN - halfSpan * 0.5);
+      this.mapCenterWorld.x = Math.max(-limit, Math.min(limit, this.mapCenterWorld.x));
+      this.mapCenterWorld.z = Math.max(-limit, Math.min(limit, this.mapCenterWorld.z));
+    };
 
     const draw = () => {
-      ctx.fillStyle = "#0e1720";
-      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      const zoom = ZOOM_LEVELS[this.mapZoomIndex];
+      const halfSpan = MAP_WORLD_SPAN / zoom;
+      const halfPx = MAP_TEX_SIZE * 0.5;
+      zoomLbl.textContent = `${zoom}x`;
 
-      const step = 10;
-      const cx = canvas.width / 2;
-      const cy = canvas.height / 2;
-      for (let sy = 0; sy < canvas.height; sy += step) {
-        for (let sx = 0; sx < canvas.width; sx += step) {
-          const wx = px + (sx - cx) / this.mapZoom;
-          const wz = pz + (sy - cy) / this.mapZoom;
-          const zx = Math.floor(wx / 64);
-          const zz = Math.floor(wz / 64);
-          if (!this.exploredZones.has(`${zx},${zz}`)) continue;
-          const [h, biome] = sampler.sampleBiomeAndHeight(wx, wz);
-          ctx.fillStyle = this.biomeColor(h, biome);
-          ctx.fillRect(sx, sy, step, step);
+      // Pass 1: Sample heights
+      for (let py = 0; py < MAP_TEX_SIZE; py++) {
+        const wz = this.mapCenterWorld.z + ((py - halfPx) / halfPx) * halfSpan;
+        for (let pxI = 0; pxI < MAP_TEX_SIZE; pxI++) {
+          const wx = this.mapCenterWorld.x + ((pxI - halfPx) / halfPx) * halfSpan;
+          heights[py * MAP_TEX_SIZE + pxI] = sampler.sampleHeightOnly(wx, wz);
         }
       }
 
-      // Pins
-      for (const pin of this.mapPins) {
-        const sx = cx + (pin.x - px) * this.mapZoom;
-        const sy = cy + (pin.z - pz) * this.mapZoom;
-        ctx.fillStyle =
-          pin.kind === "boss" ? "#ffd154" : pin.kind === "death" ? "#ff5252" : "#8ce8ff";
-        ctx.beginPath();
-        ctx.arc(sx, sy, 6, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.fillStyle = "#fff";
-        ctx.font = "12px sans-serif";
-        ctx.fillText(pin.label, sx + 8, sy + 4);
+      // Pass 2: Shaded topographic pixels (hillshading, 8m contours, snow hills, shorelines, fog-of-war)
+      const data = imgData.data;
+      for (let py = 0; py < MAP_TEX_SIZE; py++) {
+        const wz = this.mapCenterWorld.z + ((py - halfPx) / halfPx) * halfSpan;
+        for (let pxI = 0; pxI < MAP_TEX_SIZE; pxI++) {
+          const wx = this.mapCenterWorld.x + ((pxI - halfPx) / halfPx) * halfSpan;
+          const off4 = (py * MAP_TEX_SIZE + pxI) * 4;
+          if (wx * wx + wz * wz > MAP_WORLD_SPAN * MAP_WORLD_SPAN) {
+            data[off4] = 13; data[off4 + 1] = 20; data[off4 + 2] = 36; data[off4 + 3] = 255;
+            continue;
+          }
+          const idx = py * MAP_TEX_SIZE + pxI;
+          const h = heights[idx];
+          sampler.sampleBiomeAndHeightInto(wx, wz, sampleBuf);
+          const biome = sampleBuf[1];
+          let [r, g, b] = biomeRgb(biome);
+
+          if (h < -0.6) {
+            const depthT = Math.min(1, Math.max(0, (-h - 0.6) / 18));
+            r = Math.round(41 * (1 - depthT) + 15 * depthT);
+            g = Math.round(107 * (1 - depthT) + 43 * depthT);
+            b = Math.round(163 * (1 - depthT) + 87 * depthT);
+          } else {
+            // Snow-capped high hills above y = 24m
+            if (h > 24 && biome !== BiomeId.Ashlands) {
+              const snowT = Math.min(1, (h - 24) / 10);
+              r = Math.round(r * (1 - snowT) + 232 * snowT);
+              g = Math.round(g * (1 - snowT) + 240 * snowT);
+              b = Math.round(b * (1 - snowT) + 248 * snowT);
+            }
+            const hL = heights[py * MAP_TEX_SIZE + Math.max(0, pxI - 1)];
+            const hR = heights[py * MAP_TEX_SIZE + Math.min(MAP_TEX_SIZE - 1, pxI + 1)];
+            const hU = heights[Math.max(0, py - 1) * MAP_TEX_SIZE + pxI];
+            const hD = heights[Math.min(MAP_TEX_SIZE - 1, py + 1) * MAP_TEX_SIZE + pxI];
+            const shade = Math.max(-0.28, Math.min(0.28, (hL - hR + hU - hD) * 0.025));
+            const sMult = 1 + shade;
+            r = Math.min(255, Math.max(0, Math.round(r * sMult)));
+            g = Math.min(255, Math.max(0, Math.round(g * sMult)));
+            b = Math.min(255, Math.max(0, Math.round(b * sMult)));
+
+            // 8m elevation contour bands
+            if (h > 1.2 && ((h % 8) + 8) % 8 < 0.75) {
+              r = Math.round(r * 0.86);
+              g = Math.round(g * 0.86);
+              b = Math.round(b * 0.86);
+            }
+            // Bright coastal shoreline rim
+            if (h < 1.1) {
+              r = Math.round(r * 0.45 + 214 * 0.55);
+              g = Math.round(g * 0.45 + 194 * 0.55);
+              b = Math.round(b * 0.45 + 143 * 0.55);
+            }
+          }
+
+          // Fog-of-war parchment dim on unexplored zones (matching Godot WorldMapOverlay)
+          const zx = Math.floor(wx / 64);
+          const zz = Math.floor(wz / 64);
+          if (!this.exploredZones.has(`${zx},${zz}`)) {
+            r = Math.round(r * 0.44 * 0.78 + 36 * 0.22);
+            g = Math.round(g * 0.44 * 0.78 + 31 * 0.22);
+            b = Math.round(b * 0.44 * 0.78 + 26 * 0.22);
+          }
+
+          data[off4] = r;
+          data[off4 + 1] = g;
+          data[off4 + 2] = b;
+          data[off4 + 3] = 255;
+        }
       }
 
-      // Remote Vikings on World Map
+      offCtx.putImageData(imgData, 0, 0);
+      ctx.imageSmoothingEnabled = false;
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      ctx.drawImage(off, 0, 0, canvas.width, canvas.height);
+
+      const toCanvas = (wx: number, wz: number) => ({
+        x: ((wx - this.mapCenterWorld.x) / halfSpan) * (canvas.width * 0.5) + canvas.width * 0.5,
+        y: ((wz - this.mapCenterWorld.z) / halfSpan) * (canvas.height * 0.5) + canvas.height * 0.5,
+      });
+
+      // Sacrificial Stones origin cross (Gold)
+      const orig = toCanvas(0, 0);
+      ctx.strokeStyle = "#ffe040";
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(orig.x - 6, orig.y); ctx.lineTo(orig.x + 6, orig.y);
+      ctx.moveTo(orig.x, orig.y - 6); ctx.lineTo(orig.x, orig.y + 6);
+      ctx.stroke();
+
+      const meta = this.cb.onGetMapMetadata?.();
+      // Player-built Beds & Portals (Cyan dots)
+      for (const bp of meta?.bedsAndPortals || []) {
+        const pt = toCanvas(bp.x, bp.z);
+        ctx.fillStyle = "#48f0f5";
+        ctx.beginPath();
+        ctx.arc(pt.x, pt.y, 4, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      // Discovered Boss Altars (Red/Gold diamonds)
+      for (const alt of meta?.altars || []) {
+        if (!alt.discovered) continue;
+        const pt = toCanvas(alt.x, alt.z);
+        ctx.fillStyle = "#fa332e";
+        ctx.strokeStyle = "#ffd154";
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.moveTo(pt.x, pt.y - 6);
+        ctx.lineTo(pt.x + 6, pt.y);
+        ctx.lineTo(pt.x, pt.y + 6);
+        ctx.lineTo(pt.x - 6, pt.y);
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = "#fff";
+        ctx.font = "11px sans-serif";
+        ctx.fillText(alt.name, pt.x + 8, pt.y + 4);
+      }
+
+      // Last Death X Marker (Magenta)
+      if (meta?.lastDeath) {
+        const dp = toCanvas(meta.lastDeath.x, meta.lastDeath.z);
+        ctx.strokeStyle = "#ff40b8";
+        ctx.lineWidth = 2.5;
+        ctx.beginPath();
+        ctx.moveTo(dp.x - 5, dp.y - 5); ctx.lineTo(dp.x + 5, dp.y + 5);
+        ctx.moveTo(dp.x + 5, dp.y - 5); ctx.lineTo(dp.x - 5, dp.y + 5);
+        ctx.stroke();
+      }
+
+      // Custom Pins
+      for (const pin of this.mapPins) {
+        const pt = toCanvas(pin.x, pin.z);
+        ctx.fillStyle = pin.kind === "boss" ? "#ffd154" : pin.kind === "death" ? "#ff5252" : "#8ce8ff";
+        ctx.beginPath();
+        ctx.arc(pt.x, pt.y, 4.5, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = "#fff";
+        ctx.font = "11px sans-serif";
+        ctx.fillText(pin.label, pt.x + 7, pt.y + 4);
+      }
+
+      // Remote Co-op Vikings
       for (const rp of this.latestRemotePlayers) {
-        const sx = cx + (rp.pos.x - px) * this.mapZoom;
-        const sy = cy + (rp.pos.z - pz) * this.mapZoom;
+        const pt = toCanvas(rp.pos.x, rp.pos.z);
         ctx.fillStyle = "#5ce1ff";
         ctx.beginPath();
-        ctx.arc(sx, sy, 6, 0, Math.PI * 2);
+        ctx.arc(pt.x, pt.y, 5, 0, Math.PI * 2);
         ctx.fill();
         ctx.strokeStyle = "#ffffff";
         ctx.lineWidth = 1.5;
         ctx.stroke();
         ctx.fillStyle = "#b8f0ff";
-        ctx.font = "bold 12px sans-serif";
-        ctx.fillText(rp.name, sx + 8, sy + 4);
+        ctx.font = "bold 11px sans-serif";
+        ctx.fillText(rp.name, pt.x + 7, pt.y + 4);
       }
 
-      // Player triangle
+      // Local Player marker (White with dark rim)
+      const pp = toCanvas(px, pz);
       ctx.fillStyle = "#ffffff";
+      ctx.strokeStyle = "#111111";
+      ctx.lineWidth = 2;
       ctx.beginPath();
-      ctx.arc(cx, cy, 5, 0, Math.PI * 2);
+      ctx.arc(pp.x, pp.y, 5, 0, Math.PI * 2);
       ctx.fill();
+      ctx.stroke();
+
+      const [, pBiome] = sampler.sampleBiomeAndHeight(px, pz);
+      const altarCount = (meta?.altars || []).filter((a) => a.discovered).length;
+      footerEl.textContent = `Pos (${Math.round(px)}, ${Math.round(pz)}) • ${BIOME_NAMES[pBiome]} • Seed: ${meta?.worldSeed || "MIDGARD"} • Discovered Altars: ${altarCount} • Drag to pan, wheel to zoom, dbl-click to pin`;
     };
     draw();
 
-    canvas.addEventListener("click", (e) => {
+    // Drag-pan & Wheel-zoom & Double-click pin
+    let dragging = false;
+    let lastX = 0;
+    let lastY = 0;
+    canvas.addEventListener("mousedown", (e) => {
+      if (e.button !== 0) return;
+      dragging = true;
+      lastX = e.clientX;
+      lastY = e.clientY;
+      canvas.style.cursor = "grabbing";
+    });
+    window.addEventListener("mouseup", () => {
+      dragging = false;
+      canvas.style.cursor = "grab";
+    });
+    canvas.addEventListener("mousemove", (e) => {
+      if (!dragging) return;
       const rect = canvas.getBoundingClientRect();
-      const sx = ((e.clientX - rect.left) / rect.width) * canvas.width;
-      const sy = ((e.clientY - rect.top) / rect.height) * canvas.height;
-      const wx = px + (sx - canvas.width / 2) / this.mapZoom;
-      const wz = pz + (sy - canvas.height / 2) / this.mapZoom;
-      this.cb.onAddMapPin("Marker", Math.round(wx), Math.round(wz));
+      const dx = e.clientX - lastX;
+      const dy = e.clientY - lastY;
+      lastX = e.clientX;
+      lastY = e.clientY;
+      const worldPerPx = (MAP_WORLD_SPAN * 2 / ZOOM_LEVELS[this.mapZoomIndex]) / Math.max(1, rect.width);
+      this.mapCenterWorld.x -= dx * worldPerPx;
+      this.mapCenterWorld.z -= dy * worldPerPx;
+      clampCenter();
+      draw();
+    });
+    canvas.addEventListener("wheel", (e) => {
+      e.preventDefault();
+      const dir = e.deltaY < 0 ? 1 : -1;
+      const next = Math.max(0, Math.min(ZOOM_LEVELS.length - 1, this.mapZoomIndex + dir));
+      if (next !== this.mapZoomIndex) {
+        this.mapZoomIndex = next;
+        if (this.mapZoomIndex === 0) this.mapCenterWorld = { x: 0, z: 0 };
+        clampCenter();
+        draw();
+      }
+    }, { passive: false });
+    canvas.addEventListener("dblclick", (e) => {
+      const rect = canvas.getBoundingClientRect();
+      const halfSpan = MAP_WORLD_SPAN / ZOOM_LEVELS[this.mapZoomIndex];
+      const nx = ((e.clientX - rect.left) / rect.width - 0.5) * 2;
+      const ny = ((e.clientY - rect.top) / rect.height - 0.5) * 2;
+      const wx = Math.round(this.mapCenterWorld.x + nx * halfSpan);
+      const wz = Math.round(this.mapCenterWorld.z + ny * halfSpan);
+      this.cb.onAddMapPin("Marker", wx, wz);
       draw();
     });
 
     this.modalEl.querySelector("#btn-map-in")?.addEventListener("click", () => {
-      this.mapZoom = Math.min(1.6, this.mapZoom * 1.4);
-      draw();
+      if (this.mapZoomIndex < ZOOM_LEVELS.length - 1) {
+        this.mapZoomIndex++;
+        if (this.mapZoomIndex === 1) this.mapCenterWorld = { x: px, z: pz };
+        clampCenter();
+        draw();
+      }
     });
     this.modalEl.querySelector("#btn-map-out")?.addEventListener("click", () => {
-      this.mapZoom = Math.max(0.05, this.mapZoom / 1.4);
+      if (this.mapZoomIndex > 0) {
+        this.mapZoomIndex--;
+        if (this.mapZoomIndex === 0) this.mapCenterWorld = { x: 0, z: 0 };
+        clampCenter();
+        draw();
+      }
+    });
+    this.modalEl.querySelector("#btn-map-center")?.addEventListener("click", () => {
+      this.mapCenterWorld = { x: px, z: pz };
+      clampCenter();
       draw();
     });
     this.modalEl.querySelector("#btn-close-map")?.addEventListener("click", () => this.setModal("none"));
@@ -1013,64 +1409,97 @@ export class HudAndMenus {
     });
   }
 
-  private renderPauseModal(roomCode: string, connectedPeers: number): void {
-    const busSliders = (["Master", "Music", "SFX", "Ambience", "UI"] as AudioBusName[])
-      .map(
-        (b) => `<label style="display:flex;justify-content:space-between;align-items:center;gap:10px;font-size:14px">
-          <span>${b} Volume</span>
-          <input type="range" min="0" max="1" step="0.05" value="${this.audio.getBusVolume(b)}" data-bus="${b}" />
-        </label>`
-      )
-      .join("");
+  private renderPauseModal(roomCode: string, connectedPeers: number, showSettings = false): void {
+    // Matches Godot PauseMenuOverlay: obsidian-gold stack with embedded Settings sub-panel
+    if (showSettings) {
+      const busSliders = (["Master", "Music", "SFX", "Ambience", "UI"] as AudioBusName[])
+        .map(
+          (b) => `<label style="display:flex;justify-content:space-between;align-items:center;gap:10px;font-size:14px">
+            <span>${b} Volume</span>
+            <input type="range" min="0" max="1" step="0.05" value="${this.audio.getBusVolume(b)}" data-bus="${b}" />
+          </label>`
+        )
+        .join("");
+      this.modalEl.innerHTML = `
+        <div class="panel" style="width:min(480px, 92vw);border:2px solid rgba(188,142,80,0.94)">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">
+            <h2 style="margin:0;color:#f5d075">Settings</h2>
+            <button id="btn-settings-back" class="btn">Back</button>
+          </div>
+          <h3 style="margin:8px 0 6px">Audio Mix</h3>
+          <div style="display:flex;flex-direction:column;gap:8px;margin-bottom:12px">${busSliders}</div>
+          <h3 style="margin:8px 0 6px">Graphics &amp; Accessibility</h3>
+          <div style="display:flex;flex-direction:column;gap:8px;font-size:14px">
+            <label style="display:flex;justify-content:space-between">
+              Resolution Pixel Ratio
+              <select id="sel-dpr" class="input-field">
+                <option value="1.0">1.0x (Fastest)</option>
+                <option value="1.5" selected>1.5x (Balanced)</option>
+                <option value="2.0">2.0x (Crisp)</option>
+              </select>
+            </label>
+            <label style="display:flex;justify-content:space-between">
+              Screen Shake Strength
+              <input id="rng-shake" type="range" min="0" max="1" step="0.1" value="0.7" />
+            </label>
+            <label style="display:flex;gap:8px;align-items:center">
+              <input id="chk-flash" type="checkbox" /> Reduce Flashing Effects
+            </label>
+          </div>
+        </div>
+      `;
+      this.modalEl.querySelector("#btn-settings-back")?.addEventListener("click", () => {
+        this.renderPauseModal(roomCode, connectedPeers, false);
+      });
+      this.modalEl.querySelectorAll<HTMLInputElement>("[data-bus]").forEach((el) => {
+        el.addEventListener("input", () => {
+          this.audio.setBusVolume(el.dataset.bus as AudioBusName, Number(el.value));
+        });
+      });
+      this.modalEl.querySelector("#sel-dpr")?.addEventListener("change", (e) => {
+        this.cb.onPixelRatioChange(Number((e.target as HTMLSelectElement).value));
+      });
+      this.modalEl.querySelector("#rng-shake")?.addEventListener("input", (e) => {
+        this.cb.onShakeStrengthChange(Number((e.target as HTMLInputElement).value));
+      });
+      this.modalEl.querySelector("#chk-flash")?.addEventListener("change", (e) => {
+        this.cb.onReduceFlashChange((e.target as HTMLInputElement).checked);
+      });
+      return;
+    }
 
     this.modalEl.innerHTML = `
-      <div class="panel" style="width:min(540px, 92vw)">
-        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">
-          <h2>Pause &amp; Settings</h2>
+      <div class="panel" style="width:min(390px, 92vw);border:2px solid rgba(188,142,80,0.95);padding:18px">
+        <h2 style="margin:0 0 8px;text-align:center;color:#f5d075;letter-spacing:1.2px">PAUSED</h2>
+        <hr style="border:none;border-top:1px solid rgba(188,142,80,0.35);margin:0 0 12px" />
+        ${roomCode ? `<div style="margin-bottom:10px;padding:7px 10px;background:var(--bg-card);border:1px solid var(--border-gold);border-radius:4px;font-size:13px;text-align:center">Room: <strong id="pause-room-code">${roomCode}</strong> • Connected Peers: <strong id="pause-peers">${connectedPeers}</strong></div>` : ""}
+        <div style="display:flex;flex-direction:column;gap:8px">
           <button id="btn-resume" class="btn btn-primary">Resume [Esc]</button>
-        </div>
-        ${roomCode ? `<div style="margin-bottom:10px;padding:8px;background:var(--bg-card);border:1px solid var(--border-gold);border-radius:4px">Co-op Room Code: <strong id="pause-room-code">${roomCode}</strong> • Connected Peers: <strong id="pause-peers">${connectedPeers}</strong></div>` : ""}
-        <h3>Audio Mix</h3>
-        <div style="display:flex;flex-direction:column;gap:8px;margin-bottom:14px">${busSliders}</div>
-        <h3>Graphics &amp; Accessibility</h3>
-        <div style="display:flex;flex-direction:column;gap:8px;margin-bottom:14px;font-size:14px">
-          <label style="display:flex;justify-content:space-between">
-            Resolution Pixel Ratio
-            <select id="sel-dpr" class="input-field">
-              <option value="1.0">1.0x (Fastest)</option>
-              <option value="1.5" selected>1.5x (Balanced)</option>
-              <option value="2.0">2.0x (Crisp)</option>
-            </select>
-          </label>
-          <label style="display:flex;justify-content:space-between">
-            Screen Shake Strength
-            <input id="rng-shake" type="range" min="0" max="1" step="0.1" value="0.7" />
-          </label>
-          <label style="display:flex;gap:8px;align-items:center">
-            <input id="chk-flash" type="checkbox" /> Reduce Flashing Effects
-          </label>
-        </div>
-        <div style="display:flex;gap:10px;flex-wrap:wrap">
-          <button id="btn-save-now" class="btn btn-primary">Save World</button>
+          <button id="btn-pause-settings" class="btn">Settings</button>
+          <button id="btn-pause-players" class="btn">Online Players [P / O]</button>
+          <button id="btn-pause-tasks" class="btn">Toggle Saga Tasks [J]</button>
+          <button id="btn-pause-gm" class="btn" style="color:#fad175">GM Admin Console [~ / F5]</button>
+          <button id="btn-save-now" class="btn" style="color:#d6ebc9">Save World Now</button>
           <button id="btn-export-vweb" class="btn">Export .vweb Backup</button>
+          <button id="btn-pause-fullscreen" class="btn">Toggle Fullscreen</button>
+          <button id="btn-exit-menu" class="btn" style="color:#f5c28d;border-color:#9e6b3c">Save &amp; Exit to Main Menu</button>
         </div>
       </div>
     `;
 
     this.modalEl.querySelector("#btn-resume")?.addEventListener("click", () => this.setModal("none"));
-    this.modalEl.querySelectorAll<HTMLInputElement>("[data-bus]").forEach((el) => {
-      el.addEventListener("input", () => {
-        this.audio.setBusVolume(el.dataset.bus as AudioBusName, Number(el.value));
-      });
+    this.modalEl.querySelector("#btn-pause-settings")?.addEventListener("click", () => {
+      this.renderPauseModal(roomCode, connectedPeers, true);
     });
-    this.modalEl.querySelector("#sel-dpr")?.addEventListener("change", (e) => {
-      this.cb.onPixelRatioChange(Number((e.target as HTMLSelectElement).value));
+    this.modalEl.querySelector("#btn-pause-players")?.addEventListener("click", () => {
+      this.cb.onOpenPlayersBoard();
     });
-    this.modalEl.querySelector("#rng-shake")?.addEventListener("input", (e) => {
-      this.cb.onShakeStrengthChange(Number((e.target as HTMLInputElement).value));
+    this.modalEl.querySelector("#btn-pause-tasks")?.addEventListener("click", () => {
+      this.toggleTaskTracker();
+      this.setModal("none");
     });
-    this.modalEl.querySelector("#chk-flash")?.addEventListener("change", (e) => {
-      this.cb.onReduceFlashChange((e.target as HTMLInputElement).checked);
+    this.modalEl.querySelector("#btn-pause-gm")?.addEventListener("click", () => {
+      this.cb.onOpenGmConsole?.();
     });
     this.modalEl.querySelector("#btn-save-now")?.addEventListener("click", async () => {
       await this.cb.onSaveNow();
@@ -1078,6 +1507,68 @@ export class HudAndMenus {
     });
     this.modalEl.querySelector("#btn-export-vweb")?.addEventListener("click", () => {
       this.cb.onExportVWeb();
+    });
+    this.modalEl.querySelector("#btn-pause-fullscreen")?.addEventListener("click", () => {
+      if (!document.fullscreenElement) {
+        void document.documentElement.requestFullscreen?.().catch(() => {});
+      } else {
+        void document.exitFullscreen?.().catch(() => {});
+      }
+    });
+    this.modalEl.querySelector("#btn-exit-menu")?.addEventListener("click", async () => {
+      await this.cb.onExitToMenu?.();
+    });
+  }
+
+  public renderGmConsoleModal(): void {
+    const logHtml = this.gmLogs
+      .slice(-24)
+      .map((l) => `<div style="font-family:monospace;font-size:12px;color:#e8dfcc;margin-bottom:3px">${this.escapeHtml(l)}</div>`)
+      .join("");
+    this.modalEl.innerHTML = `
+      <div class="panel" style="width:min(680px, 94vw);border:2px solid #c99d45">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
+          <h2 style="margin:0;color:#f5d075">GM Admin Console [~ / F5]</h2>
+          <button id="btn-close-gm" class="btn">Close [Esc]</button>
+        </div>
+        <div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:8px">
+          <button class="btn" data-gm-quick="god" style="font-size:12px;padding:4px 8px">Toggle God</button>
+          <button class="btn" data-gm-quick="nocost" style="font-size:12px;padding:4px 8px">Toggle NoCost</button>
+          <button class="btn" data-gm-quick="heal" style="font-size:12px;padding:4px 8px">Full Heal</button>
+          <button class="btn" data-gm-quick="time 0.33" style="font-size:12px;padding:4px 8px">Morning</button>
+          <button class="btn" data-gm-quick="time 0.88" style="font-size:12px;padding:4px 8px">Night</button>
+          <button class="btn" data-gm-quick="give wood 50" style="font-size:12px;padding:4px 8px">+50 Wood</button>
+          <button class="btn" data-gm-quick="give bronze_pickaxe 1" style="font-size:12px;padding:4px 8px">+Bronze Pickaxe</button>
+          <button class="btn" data-gm-quick="clear_enemies" style="font-size:12px;padding:4px 8px">Clear Enemies</button>
+        </div>
+        <div id="gm-log-box" style="height:220px;overflow:auto;background:rgba(0,0,0,0.45);border:1px solid #4f4434;border-radius:4px;padding:8px;margin-bottom:8px">${logHtml}</div>
+        <form id="gm-cmd-form" style="display:flex;gap:6px">
+          <input id="gm-cmd-input" class="input-field" style="flex:1;font-family:monospace;font-size:13px" placeholder="Type command (e.g. give iron 20, spawn wolf 1, tp 0 20, help)..." autocomplete="off" />
+          <button type="submit" class="btn btn-primary">Run</button>
+        </form>
+      </div>
+    `;
+    const input = this.modalEl.querySelector("#gm-cmd-input") as HTMLInputElement;
+    const logBox = this.modalEl.querySelector("#gm-log-box") as HTMLDivElement;
+    logBox.scrollTop = logBox.scrollHeight;
+    input.focus();
+
+    const runCmd = (cmd: string) => {
+      const clean = cmd.trim();
+      if (!clean) return;
+      this.gmLogs.push(`> ${clean}`);
+      const res = this.cb.onExecuteGmCommand?.(clean) || "OK";
+      this.gmLogs.push(res);
+      this.renderGmConsoleModal();
+    };
+
+    this.modalEl.querySelector("#btn-close-gm")?.addEventListener("click", () => this.setModal("none"));
+    this.modalEl.querySelector("#gm-cmd-form")?.addEventListener("submit", (e) => {
+      e.preventDefault();
+      runCmd(input.value);
+    });
+    this.modalEl.querySelectorAll<HTMLButtonElement>("[data-gm-quick]").forEach((btn) => {
+      btn.addEventListener("click", () => runCmd(btn.dataset.gmQuick!));
     });
   }
 

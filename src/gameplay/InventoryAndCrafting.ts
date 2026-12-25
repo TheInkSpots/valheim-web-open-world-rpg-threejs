@@ -36,11 +36,23 @@ export class InventoryAndCrafting {
     }
   }
 
-  public grantStarterLoadout(): void {
-    this.addItem("torch", 1);
+  public grantStarterLoadout(stats?: StatsAndSkills): void {
+    // Matches Godot GameConfig.starter_items + InventoryComponent.grant_starter_kit()
+    this.addItem("stone_axe", 1);
+    this.addItem("hammer", 1);
     this.addItem("club", 1);
-    this.addItem("raspberry", 3);
-    this.selectHotbar(1); // Equip Wood Club by default
+    this.addItem("crude_bow", 1);
+    this.addItem("raspberry", 5);
+    this.addItem("cooked_boar_meat", 3);
+    this.addItem("wood_shield", 1);
+    this.addItem("wood_arrow", 25);
+    this.addItem("rag_tunic", 1);
+    this.addItem("wood", 16);
+    this.addItem("stone", 6);
+    this.equippedChestId = "rag_tunic";
+    this.equippedShieldId = "wood_shield";
+    if (stats) this.syncEquipmentModifiers(stats);
+    this.selectHotbar(0); // Equip Stone Axe in slot 1 (matching Godot)
   }
 
   public selectHotbar(index: number): void {

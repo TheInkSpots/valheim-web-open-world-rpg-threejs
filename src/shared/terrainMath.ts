@@ -21,11 +21,12 @@ export interface ZoneTreePlacement {
   hp: number;
   woodType: "wood" | "core_wood" | "fine_wood" | "ancient_bark" | "yggdrasil_wood" | "ashwood";
   qty: number;
+  requiredTier?: number;
 }
 
 export interface ZonePickupPlacement {
   zdoId: number;
-  item: "raspberry" | "mushroom" | "red_mushroom" | "stone" | "flint" | "honey" | "blueberry" | "thistle" | "cloudberry" | "flax" | "barley";
+  item: "raspberry" | "mushroom" | "red_mushroom" | "stone" | "flint" | "honey" | "blueberry" | "thistle" | "cloudberry" | "flax" | "barley" | "ancient_seed" | "withered_bone" | "dragon_egg" | "jotunn_heart";
   x: number;
   y: number;
   z: number;
@@ -34,11 +35,12 @@ export interface ZonePickupPlacement {
 
 export interface ZoneOrePlacement {
   zdoId: number;
-  oreKind: "copper_ore" | "tin_ore" | "scrap_iron" | "silver_ore" | "black_marble" | "flametal_ore" | "frost_alloy";
+  oreKind: "stone" | "copper_ore" | "tin_ore" | "scrap_iron" | "silver_ore" | "black_metal_scrap" | "black_marble" | "flametal_ore" | "frost_alloy";
   originX: number;
   originY: number;
   originZ: number;
   voxelSize: number;
+  requiredTier?: number;
   gridCoords: Int32Array;
 }
 
@@ -463,41 +465,55 @@ export function generateZonePlacements(
     if (Math.hypot(wx, wz) < 28) continue;
 
     const [wy, biome] = sampler.sampleBiomeAndHeight(wx, wz);
-    if (wy < 1.0 || biome === BiomeId.Ocean || biome === BiomeId.Mountain || biome === BiomeId.DeepNorth) continue;
+    if (wy < 1.0 || biome === BiomeId.Ocean || biome === BiomeId.DeepNorth) continue;
 
     let kind: ZoneTreePlacement["kind"] = "beech";
     let woodType: ZoneTreePlacement["woodType"] = "wood";
     let hp = 60;
     let qty = 8;
+    let requiredTier = 0;
 
     if (biome === BiomeId.Meadows) {
       const r = rng();
       kind = r > 0.82 ? "birch" : "beech";
       woodType = kind === "birch" ? "fine_wood" : "wood";
-      hp = kind === "birch" ? 95 : 60;
-      qty = kind === "birch" ? 10 : 8;
+      hp = kind === "birch" ? 95 : 55;
+      qty = kind === "birch" ? 10 : 10;
+      requiredTier = kind === "birch" ? 1 : 0;
     } else if (biome === BiomeId.BlackForest) {
       kind = rng() > 0.45 ? "pine" : "fir";
       woodType = kind === "pine" ? "core_wood" : "wood";
-      hp = 85;
+      hp = 80;
       qty = 10;
+      requiredTier = 1;
+    } else if (biome === BiomeId.Mountain) {
+      if (rng() < 0.45) continue;
+      kind = "fir";
+      woodType = "core_wood";
+      hp = 90;
+      qty = 10;
+      requiredTier = 1;
     } else if (biome === BiomeId.Swamp) {
       kind = "swamp_tree";
       woodType = "ancient_bark";
-      hp = 100;
+      hp = 95;
+      requiredTier = 1;
     } else if (biome === BiomeId.Mistlands) {
       kind = "yggdrasil_shoot";
       woodType = "yggdrasil_wood";
       hp = 140;
+      requiredTier = 2;
     } else if (biome === BiomeId.Ashlands) {
       kind = "ash_tree";
       woodType = "ashwood";
-      hp = 150;
+      hp = 140;
+      requiredTier = 2;
     } else if (biome === BiomeId.Plains) {
       if (rng() < 0.72) continue;
       kind = "birch";
       woodType = "fine_wood";
       hp = 95;
+      requiredTier = 1;
     } else {
       continue;
     }
@@ -512,10 +528,11 @@ export function generateZonePlacements(
       hp,
       woodType,
       qty,
+      requiredTier,
     });
   }
 
-  // Pickups (stones, flint near water, berries, mushrooms, honey, flax, barley)
+  // Pickups (stones, flint near water, berries, mushrooms, honey/beehive, flax, barley, saplings, shrines)
   for (let i = 0; i < 14; i++) {
     const wx = baseX + 2 + rng() * (ZONE_SIZE - 4);
     const wz = baseZ + 2 + rng() * (ZONE_SIZE - 4);
@@ -530,14 +547,21 @@ export function generateZonePlacements(
     } else if (biome === BiomeId.Meadows) {
       const r = rng();
       if (r < 0.36) item = "raspberry";
-      else if (r < 0.56) item = "red_mushroom";
-      else if (r < 0.66) item = "honey";
+      else if (r < 0.54) item = "red_mushroom";
+      else if (r < 0.68) item = "honey";
       else item = "stone";
     } else if (biome === BiomeId.BlackForest) {
-      item = rng() < 0.45 ? "blueberry" : rng() < 0.65 ? "thistle" : "stone";
+      const r = rng();
+      item = r < 0.38 ? "blueberry" : r < 0.58 ? "ancient_seed" : r < 0.76 ? "thistle" : "stone";
+    } else if (biome === BiomeId.Swamp) {
+      item = rng() < 0.55 ? "withered_bone" : "stone";
+    } else if (biome === BiomeId.Mountain) {
+      item = rng() < 0.35 ? "dragon_egg" : "stone";
     } else if (biome === BiomeId.Plains) {
       const r = rng();
       item = r < 0.38 ? "cloudberry" : r < 0.62 ? "flax" : r < 0.85 ? "barley" : "stone";
+    } else if (biome === BiomeId.DeepNorth) {
+      item = rng() < 0.35 ? "jotunn_heart" : "stone";
     } else {
       item = "stone";
     }
@@ -548,31 +572,54 @@ export function generateZonePlacements(
       x: wx,
       y: wy,
       z: wz,
-      qty: item === "raspberry" || item === "blueberry" ? 2 : 1,
+      qty:
+        item === "raspberry" || item === "blueberry"
+          ? 4
+          : item === "cloudberry" || item === "flax" || item === "barley"
+            ? 5
+            : item === "stone" || item === "flint" || item === "honey"
+              ? 3
+              : item === "ancient_seed"
+                ? 2
+                : 1,
     });
   }
 
-  // Ore Deposits
-  const oreCount = 1 + (rng() > 0.65 ? 1 : 0);
+  // Ore & Mineral Deposits (matching Godot terrain_chunk.gd)
+  const oreCount = 1 + (rng() > 0.55 ? 1 : 0);
   for (let i = 0; i < oreCount; i++) {
     const wx = baseX + 12 + rng() * (ZONE_SIZE - 24);
     const wz = baseZ + 12 + rng() * (ZONE_SIZE - 24);
+    if (Math.hypot(wx, wz) < 26) continue;
     const [wy, biome] = sampler.sampleBiomeAndHeight(wx, wz);
     if (wy < 1.5) continue;
 
     let oreKind: ZoneOrePlacement["oreKind"] | null = null;
-    if (biome === BiomeId.BlackForest) {
+    let requiredTier = 1;
+    if (biome === BiomeId.Meadows) {
+      oreKind = "stone";
+      requiredTier = 0;
+    } else if (biome === BiomeId.BlackForest) {
       oreKind = wy < 5.0 && rng() < 0.45 ? "tin_ore" : "copper_ore";
+      requiredTier = 1;
     } else if (biome === BiomeId.Swamp) {
       oreKind = "scrap_iron";
+      requiredTier = 1;
     } else if (biome === BiomeId.Mountain) {
       oreKind = "silver_ore";
+      requiredTier = 2;
+    } else if (biome === BiomeId.Plains) {
+      oreKind = "black_metal_scrap";
+      requiredTier = 2;
     } else if (biome === BiomeId.Mistlands) {
       oreKind = "black_marble";
+      requiredTier = 2;
     } else if (biome === BiomeId.Ashlands) {
       oreKind = "flametal_ore";
+      requiredTier = 2;
     } else if (biome === BiomeId.DeepNorth) {
       oreKind = "frost_alloy";
+      requiredTier = 2;
     }
     if (!oreKind) continue;
 
@@ -583,6 +630,7 @@ export function generateZonePlacements(
       originY: wy,
       originZ: wz,
       voxelSize: 0.5,
+      requiredTier,
       gridCoords: buildOreVoxels(oreKind, rng),
     });
   }

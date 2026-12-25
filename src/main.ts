@@ -11,6 +11,8 @@ import { CharacterPhysics } from "./physics/CharacterPhysics";
 import { SmokeSimulationManager } from "./physics/SmokeSimulation";
 import { ZoneStreamer } from "./world/ZoneStreamer";
 import { TerrainEditor } from "./world/TerrainEditor";
+import { MenuBackdrop } from "./world/MenuBackdrop";
+import { GmTestArena } from "./world/GmTestArena";
 import { StatsAndSkills } from "./gameplay/StatsAndSkills";
 import { ChestContainerState, InventoryAndCrafting } from "./gameplay/InventoryAndCrafting";
 import { BuildingSystem } from "./gameplay/BuildingSystem";
@@ -98,6 +100,12 @@ class ValheimGameApp {
   private combat!: CombatSystem;
   private hud!: HudAndMenus;
   private saga = new SagaTaskTracker();
+  private menuBackdrop: MenuBackdrop | null = null;
+  private gmArena: GmTestArena | null = null;
+  private isGmMap = false;
+  private godMode = false;
+  private noCost = false;
+  private lastDeathPos: { x: number; z: number } | null = null;
   private comboStep = 0;
 
   private remotePeers = new Map<number, RemotePeerVisual>();
@@ -140,6 +148,9 @@ class ValheimGameApp {
         this.network.startSolo(seed, name);
         await this.enterWorld(name, seed, loadExisting);
       },
+      onStartGmMap: async () => {
+        await this.enterGmTestArena();
+      },
       onHostOnline: async (name, seed, wsUrl, roomCode) => {
         const res = await this.network.hostOnlineRoom(seed, name, wsUrl, roomCode);
         await this.enterWorld(name, seed, false);
@@ -149,6 +160,41 @@ class ValheimGameApp {
         const res = await this.network.joinOnlineRoom(roomCode, name, wsUrl);
         await this.enterWorld(name, res.roomCode || "MIDGARD", false);
       },
+      onQuickCoop: async (name, seed, roomCode, wsUrl) => {
+        const res = await this.network.joinOnlineRoom(roomCode, name, wsUrl, "join_or_host");
+        await this.enterWorld(name, res.isHost ? seed : res.roomCode || "MIDGARD", false);
+        return res.roomCode;
+      },
+      onExitToMenu: async () => {
+        await this.exitToMainMenu();
+      },
+      onOpenGmConsole: () => {
+        if (!this.started) return;
+        this.hud.setModal("gm_console");
+      },
+      onExecuteGmCommand: (cmd) => this.executeGmCommand(cmd),
+      onGetMapMetadata: () => ({
+        worldSeed: this.worldSeedStr,
+        altars: FORSAKEN_BOSSES.map((b) => {
+          const loc = this.streamer.sampler.getBossAltarLocation(b.index);
+          return {
+            bossIndex: b.index,
+            name: b.name,
+            x: loc.x,
+            z: loc.z,
+            discovered: this.bossSystem.discoveredBossAltars.has(b.index),
+          };
+        }),
+        bedsAndPortals: [...this.building.buildings.values()]
+          .filter((b) => {
+            const d = BUILD_PIECE_BY_TYPE_ID.get(b.pieceTypeId);
+            return Boolean(d?.isBed || d?.isPortal);
+          })
+          .map((b) => ({ id: `b_${b.zdoId}`, x: b.pos.x, z: b.pos.z })),
+        lastDeath: this.lastDeathPos,
+      }),
+      onGetSelectedBuildId: () => this.building?.selectedPiece?.id || "",
+      onIsNoCost: () => this.noCost,
       onImportVWeb: async (file) => {
         const text = await file.text();
         const bundle = JSON.parse(text) as FullVWebBundle;
@@ -314,6 +360,22 @@ class ValheimGameApp {
     const existing = await this.saveManager.loadBundle().catch(() => null);
     this.hud.setHasSavedWorld(Boolean(existing));
 
+    this.menuBackdrop = new MenuBackdrop(this.gameRenderer.scene);
+    this.gameRenderer.updateAtmosphere({ x: 0, y: 2, z: 0 }, {
+      timeOfDay01: 0.78, // Atmospheric Nordic twilight for Main Menu campsite diorama
+      stormIntensity: 0.15,
+      biome: BiomeId.BlackForest,
+      inMistlands: false,
+      hasWisplight: false,
+    });
+    window.addEventListener("mousemove", (e) => {
+      if (!this.started && this.menuBackdrop) {
+        const nx = (e.clientX / Math.max(1, window.innerWidth) - 0.5) * 2;
+        const ny = (e.clientY / Math.max(1, window.innerHeight) - 0.5) * 2;
+        this.menuBackdrop.setMouseOffset(nx, ny);
+      }
+    });
+
     this.wireNetworkCallbacks();
     this.exposeTestApis();
 
@@ -325,6 +387,259 @@ class ValheimGameApp {
     });
 
     this.gameRenderer.startLoop((dt) => this.frame(dt));
+
+    const urlParams = new URLSearchParams(window.location.search);
+    if (urlParams.get("gm") === "1") {
+      await this.enterGmTestArena();
+    }
+  }
+
+  private async exitToMainMenu(): Promise<void> {
+    if (this.started && !this.isGmMap) {
+      await this.saveManager.saveBundle(this.captureWorldDelta(), this.captureProfile()).catch(() => {});
+    }
+    this.started = false;
+    this.isGmMap = false;
+    this.network.disconnect();
+    for (const rp of this.remotePeers.values()) {
+      rp.rig.dispose();
+      this.gameRenderer.scene.remove(rp.mesh);
+    }
+    this.remotePeers.clear();
+    if (this.gmArena) {
+      this.gmArena.dispose();
+      this.gmArena = null;
+    }
+    if (this.streamer) {
+      this.streamer.dispose();
+      this.streamer = null as unknown as ZoneStreamer;
+    }
+    if (this.physicsWorld) {
+      this.physicsWorld.dispose();
+      this.physicsWorld = null as unknown as PhysicsWorld;
+    }
+    // Clear scene meshes except lights before restoring Main Menu backdrop
+    for (const child of [...this.gameRenderer.scene.children]) {
+      if (!(child as THREE.Light).isLight) {
+        this.gameRenderer.scene.remove(child);
+      }
+    }
+    this.menuBackdrop = new MenuBackdrop(this.gameRenderer.scene);
+    this.gameRenderer.updateAtmosphere({ x: 0, y: 2, z: 0 }, {
+      timeOfDay01: 0.78,
+      stormIntensity: 0.15,
+      biome: BiomeId.BlackForest,
+      inMistlands: false,
+      hasWisplight: false,
+    });
+    const existing = await this.saveManager.loadBundle().catch(() => null);
+    this.hud.setHasSavedWorld(Boolean(existing));
+    this.hud.setModal("title");
+  }
+
+  private async enterGmTestArena(): Promise<void> {
+    this.network.startSolo("GM-DEBUG", "GM_Viking");
+    if (this.menuBackdrop) {
+      this.menuBackdrop.dispose();
+      this.menuBackdrop = null;
+    }
+    if (this.gmArena) {
+      this.gmArena.dispose();
+      this.gmArena = null;
+    }
+    if (this.physicsWorld) {
+      this.streamer?.dispose();
+      this.physicsWorld.dispose();
+    }
+    for (const child of [...this.gameRenderer.scene.children]) {
+      if (!(child as THREE.Light).isLight) {
+        this.gameRenderer.scene.remove(child);
+      }
+    }
+
+    this.isGmMap = true;
+    this.worldSeedStr = "GM-DEBUG";
+    this.worldSeedNum = 4242;
+    this.worldTime = 450; // Bright morning light
+    this.physicsWorld = new PhysicsWorld(this.R);
+    // Lightweight ZoneStreamer kept for sampler/map compatibility, but hidden in GM Arena
+    this.streamer = new ZoneStreamer(
+      4242,
+      this.R,
+      this.physicsWorld.world,
+      this.gameRenderer.scene,
+      this.textures
+    );
+    this.streamer.oceanMesh.visible = false;
+    this.streamer.sacrificialStonesGroup.visible = false;
+    this.terrainEditor = new TerrainEditor(this.streamer);
+
+    const smokeGeo = new THREE.PlaneGeometry(0.95, 0.95);
+    const smokeMat = new THREE.MeshBasicMaterial({
+      map: this.textures.smokeTex,
+      transparent: true,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+    });
+    const smokeInst = new THREE.InstancedMesh(smokeGeo, smokeMat, 120);
+    smokeInst.frustumCulled = false;
+    this.gameRenderer.scene.add(smokeInst);
+    this.smokeSim = new SmokeSimulationManager(this.R, this.physicsWorld.world, smokeInst);
+
+    this.building = new BuildingSystem(
+      this.R,
+      this.physicsWorld.world,
+      this.gameRenderer.scene,
+      this.textures,
+      this.smokeSim,
+      () => 0
+    );
+    this.stats = new StatsAndSkills();
+    this.inventory = new InventoryAndCrafting();
+    this.player = new PlayerController(this.gameRenderer.scene, this.stats, this.inventory);
+    this.player.name = "GM_Viking";
+    this.player.spawnPoint = { x: 0, y: 1.2, z: 4 };
+    this.player.onToast = (m) => this.hud.addToast(m);
+    this.creatures = new CreatureManager(this.R, this.physicsWorld.world, this.gameRenderer.scene, this.streamer);
+    this.bossSystem = new BossSystem(this.gameRenderer.scene, this.streamer);
+    this.cameraRig = new CameraRig(this.R, this.physicsWorld.world, this.gameRenderer.camera);
+    this.combat = new CombatSystem(
+      this.gameRenderer.scene,
+      this.streamer,
+      this.terrainEditor,
+      this.creatures,
+      this.bossSystem,
+      this.cameraRig,
+      this.audio
+    );
+
+    this.gmArena = new GmTestArena(this.R, this.physicsWorld.world, this.gameRenderer.scene, this.building, {
+      onGrantItems: (title, items) => {
+        for (const [id, qty] of items) this.inventory.addItem(id, qty);
+        this.audio.playSfx("pickup");
+        this.hud.addToast(`Granted ${title} supply pack!`);
+      },
+      onTeleport: (x, y, z) => {
+        this.charPhysics.teleport(x, y, z);
+        this.hud.addToast(`Teleported to (${x}, ${z})`);
+      },
+      onSpawnEnemy: (creatureId, stars, x, y, z) => {
+        const c = this.creatures.spawnCreature(creatureId, { x, y, z }, stars);
+        if (c) this.hud.addToast(`Spawned ${c.def.name}${stars > 0 ? "★".repeat(stars) : ""}`);
+      },
+      onSpawnBoss: (bossId, x, y, z) => {
+        const b = findBossById(bossId);
+        if (b) {
+          const res = this.bossSystem.summonBoss(b.index, { x, y, z }, this.inventory, true);
+          if (res.ok) this.hud.addToast(`Summoned ${b.name}!`);
+          else if (res.reason) this.hud.addToast(res.reason);
+        }
+      },
+      onSpawnShip: (kind, x, y, z) => {
+        const s = this.building.spawnShip(Date.now() % 900000, kind, { x, y, z }, 0);
+        if (s) this.hud.addToast(`Spawned ${kind}!`);
+      },
+      onDamagePlayer: (amt) => {
+        this.player.applyDamage(amt);
+        this.hud.addToast(`-${amt} HP (Damage Pad)`);
+      },
+      onApplyClimateEffect: (fx) => {
+        if (fx === "rested") this.player.status.restedSec = 60;
+        else if (fx === "wet") this.player.status.wetSec = 60;
+        else if (fx === "freezing") this.player.status.freezing = true;
+        else if (fx === "cold") this.player.status.cold = true;
+        else if (fx === "burning") this.player.applyDamage(8);
+        this.player.syncStatusAndPowerModifiers();
+        this.hud.addToast(`Applied '${fx}' status effect!`);
+      },
+      onSkipTime: (sec) => {
+        this.worldTime += sec;
+        this.hud.addToast(`Skipped +${sec}s world time`);
+      },
+      onToast: (msg) => this.hud.addToast(msg),
+    });
+
+    const spawnPos = { x: 0, y: 1.2, z: 4 };
+    this.charPhysics = new CharacterPhysics(this.R, this.physicsWorld.world, spawnPos);
+    this.cameraRig.snapTo(spawnPos);
+    this.inventory.grantStarterLoadout(this.stats);
+    this.hud.syncExploredAndPins(this.exploredZones, this.mapPins);
+
+    this.started = true;
+    this.hud.setModal("none");
+    this.hud.addToast("GM Test Map loaded! Press [~] or [F5] for GM Console, [B] Build, [Tab] Bag.");
+  }
+
+  private executeGmCommand(raw: string): string {
+    const parts = raw.trim().split(/\s+/);
+    const cmd = (parts[0] || "").toLowerCase();
+    switch (cmd) {
+      case "help":
+        return "Commands: god | nocost | heal | give <itemId> [qty] | spawn <creature|boss> [stars] | tp <x> <z> | time <0..1> | skip_queues <sec> | clear_enemies";
+      case "god":
+        this.godMode = !this.godMode;
+        if (this.godMode) this.player.hp = this.stats.getStat("maxHp");
+        return `God Mode: ${this.godMode ? "ON" : "OFF"}`;
+      case "nocost":
+        this.noCost = !this.noCost;
+        return `No-Cost Building: ${this.noCost ? "ON" : "OFF"}`;
+      case "heal":
+        this.player.hp = this.stats.getStat("maxHp");
+        this.player.stamina = this.stats.getStat("maxStamina");
+        this.player.eitr = this.stats.getStat("maxEitr");
+        return "Player vitals restored to 100%.";
+      case "give": {
+        const itemId = (parts[1] || "").toLowerCase();
+        const qty = Math.max(1, Number(parts[2] || 1) | 0);
+        if (!ITEMS[itemId]) return `Unknown item '${itemId}'.`;
+        this.inventory.addItem(itemId, qty);
+        return `Granted ${qty}x ${ITEMS[itemId].name}.`;
+      }
+      case "spawn": {
+        const target = (parts[1] || "").toLowerCase();
+        const stars = Math.min(2, Math.max(0, Number(parts[2] || 0) | 0)) as 0 | 1 | 2;
+        const p = this.charPhysics.currPos;
+        const boss = findBossById(target);
+        if (boss) {
+          const res = this.bossSystem.summonBoss(boss.index, { x: p.x, y: p.y, z: p.z - 6 }, this.inventory, true);
+          return res.ok ? `Summoned boss ${boss.name}.` : res.reason || "Failed to summon boss.";
+        }
+        const c = this.creatures.spawnCreature(target, { x: p.x, y: p.y, z: p.z - 5 }, stars);
+        return c ? `Spawned ${c.def.name} (${stars}★).` : `Unknown creature '${target}'.`;
+      }
+      case "tp": {
+        const x = Number(parts[1]);
+        const z = Number(parts[2]);
+        if (!Number.isFinite(x) || !Number.isFinite(z)) return "Usage: tp <x> <z>";
+        const y = this.isGmMap ? 1.2 : this.streamer.sampler.sampleHeightOnly(x, z) + 1.2;
+        this.charPhysics.teleport(x, y, z);
+        return `Teleported to (${x}, ${Math.round(y)}, ${z}).`;
+      }
+      case "time": {
+        const frac = Number(parts[1]);
+        if (!Number.isFinite(frac)) return "Usage: time <0.0..0.99>";
+        const day = Math.floor(this.worldTime / this.dayLengthSec);
+        this.worldTime = (day + Math.max(0, Math.min(0.99, frac))) * this.dayLengthSec;
+        return `Time of day set to ${Math.round(frac * 24)}:00.`;
+      }
+      case "skip_queues": {
+        const sec = Math.max(1, Number(parts[1] || 60));
+        this.worldTime += sec;
+        return `Fast-forwarded world clock by +${sec}s.`;
+      }
+      case "clear_enemies": {
+        const count = this.creatures.creatures.size;
+        for (const id of [...this.creatures.creatures.keys()]) {
+          this.creatures.removeCreature(id);
+        }
+        if (this.bossSystem.activeBoss) {
+          this.bossSystem.damageBoss(999999);
+        }
+        return `Cleared ${count} creatures.`;
+      }
+      default:
+        return `Unknown command '${cmd}'. Type 'help'.`;
+    }
   }
 
   private async enterWorld(
@@ -337,7 +652,16 @@ class ValheimGameApp {
     const seedNum = forcedSeedNum !== undefined ? forcedSeedNum : hashSeedString(this.worldSeedStr);
     this.worldSeedNum = seedNum;
     this.network.worldSeedInt = seedNum;
+    this.isGmMap = false;
 
+    if (this.menuBackdrop) {
+      this.menuBackdrop.dispose();
+      this.menuBackdrop = null;
+    }
+    if (this.gmArena) {
+      this.gmArena.dispose();
+      this.gmArena = null;
+    }
     if (this.physicsWorld) {
       this.streamer?.dispose();
       this.physicsWorld.dispose();
@@ -383,6 +707,7 @@ class ValheimGameApp {
     this.player.name = playerName;
     this.player.onToast = (m) => this.hud.addToast(m);
     this.player.onDeath = (grave) => {
+      this.lastDeathPos = { x: Math.round(grave.pos.x), z: Math.round(grave.pos.z) };
       this.mapPins.push({
         id: `death-${grave.zdoId}`,
         label: "Death",
@@ -452,7 +777,7 @@ class ValheimGameApp {
       this.applyWorldDelta(loaded.world);
       this.applyProfile(loaded.profile);
     } else {
-      this.inventory.grantStarterLoadout();
+      this.inventory.grantStarterLoadout(this.stats);
     }
     this.hud.syncExploredAndPins(this.exploredZones, this.mapPins);
 
@@ -933,7 +1258,13 @@ class ValheimGameApp {
   }
 
   private frame(realDt: number): void {
-    if (!this.started || this.network.migrating) return;
+    if (!this.started) {
+      if (this.menuBackdrop) {
+        this.menuBackdrop.update(realDt, this.gameRenderer.camera);
+      }
+      return;
+    }
+    if (this.network.migrating) return;
 
     const timeScale = this.cameraRig.getTimeScale();
     const simDt = realDt * timeScale;
@@ -986,6 +1317,10 @@ class ValheimGameApp {
     }
     if (this.input.consumePressed("KeyJ") && this.hud.activeModal === "none") {
       this.hud.toggleTaskTracker();
+    }
+    if (this.input.consumePressed("Backquote") || this.input.consumePressed("F5")) {
+      if (this.hud.activeModal === "gm_console") this.hud.setModal("none");
+      else if (this.hud.activeModal === "none") this.hud.setModal("gm_console");
     }
     if (
       (this.input.consumePressed("KeyT") || this.input.consumePressed("Enter")) &&
@@ -1129,9 +1464,13 @@ class ValheimGameApp {
     }
 
     const pos = this.charPhysics.currPos;
-    this.streamer.sampler.sampleBiomeAndHeightInto(pos.x, pos.z, this.playerSampleBuf);
-    const curGroundY = this.playerSampleBuf[0];
-    const curBiome = this.playerSampleBuf[1];
+    let curGroundY = 0;
+    let curBiome = BiomeId.Meadows;
+    if (!this.isGmMap) {
+      this.streamer.sampler.sampleBiomeAndHeightInto(pos.x, pos.z, this.playerSampleBuf);
+      curGroundY = this.playerSampleBuf[0];
+      curBiome = this.playerSampleBuf[1];
+    }
     const moveSpeedBase = sneaking ? 3.0 : sprinting ? 8.2 : 5.2;
     const speedMult =
       this.stats.getStat("moveSpeedMult") *
@@ -1151,8 +1490,8 @@ class ValheimGameApp {
         ? this.building.computePlacementPreview(
             { x: pos.x, y: pos.y + 1.5, z: pos.z },
             rayDir,
-            (wx, wz) => this.streamer.sampler.sampleBiomeAndHeight(wx, wz)[0],
-            (wx, wz) => sampleOceanHeight(wx, wz, this.worldTime, this.stormIntensity)
+            (wx, wz) => (this.isGmMap ? 0 : this.streamer.sampler.sampleBiomeAndHeight(wx, wz)[0]),
+            (wx, wz) => (this.isGmMap ? 0 : sampleOceanHeight(wx, wz, this.worldTime, this.stormIntensity))
           )
         : undefined;
     this.building.updateGhostVisual(isHammer && this.hud.activeModal === "none", preview);
@@ -1229,7 +1568,7 @@ class ValheimGameApp {
           jumpQueued = false;
         }
         const zoneKey = `${Math.floor(pos.x / ZONE_SIZE)},${Math.floor(pos.z / ZONE_SIZE)}`;
-        const ready = this.streamer.physicsStreamer.hasZone(zoneKey);
+        const ready = this.isGmMap || this.streamer.physicsStreamer.hasZone(zoneKey);
         this.charPhysics.step(
           fixedDt,
           wishDirX,
@@ -1252,9 +1591,13 @@ class ValheimGameApp {
       );
     });
 
-    if (this.charPhysics.lastFallDamage > 0) {
+    if (this.charPhysics.lastFallDamage > 0 && !this.godMode) {
       this.player.applyDamage(this.charPhysics.lastFallDamage);
       this.combat.spawnDamageNumber(pos.x, pos.y + 1.8, pos.z, `-${this.charPhysics.lastFallDamage}`, "#ff6655");
+    }
+    if (this.godMode) {
+      this.player.hp = this.stats.getStat("maxHp");
+      this.player.stamina = this.stats.getStat("maxStamina");
     }
 
     // Exertion stamina drain
@@ -1312,14 +1655,17 @@ class ValheimGameApp {
       this.firePositionsBuf,
       isNight,
       (c, dmg) => {
-        this.combat.resolveIncomingAttack(this.player, dmg, c, c.pos);
+        if (!this.godMode) this.combat.resolveIncomingAttack(this.player, dmg, c, c.pos);
       },
-      this.network.isWorldAuthority()
+      this.network.isWorldAuthority(),
+      !this.isGmMap,
+      this.isGmMap ? 0 : null
     );
     this.bossSystem.stepBoss(simDt, pos, (boss, dmg) => {
-      this.combat.resolveIncomingAttack(this.player, dmg, undefined, boss.pos);
-    });
+      if (!this.godMode) this.combat.resolveIncomingAttack(this.player, dmg, undefined, boss.pos);
+    }, this.isGmMap ? 0 : null);
     this.combat.step(simDt, this.player);
+    this.gmArena?.update(realDt);
 
     // Interpolated render transforms
     const interpPos = this.charPhysics.getInterpolatedFeetPos(this.physicsWorld.alpha);
@@ -1355,9 +1701,11 @@ class ValheimGameApp {
       });
     }
 
-    // Stream Terrain & Update Atmosphere
-    this.streamer.update(interpPos.x, interpPos.z, this.worldTime, this.stormIntensity);
-    this.terrainEditor.update();
+    // Stream Terrain & Update Atmosphere (skip world terrain streaming in GM Test Arena)
+    if (!this.isGmMap) {
+      this.streamer.update(interpPos.x, interpPos.z, this.worldTime, this.stormIntensity);
+      this.terrainEditor.update();
+    }
     this.cameraRig.update(realDt, interpPos);
 
     this.gameRenderer.updateAtmosphere(interpPos, {
@@ -1494,14 +1842,16 @@ class ValheimGameApp {
       return;
     }
     const piece = this.building.selectedPiece;
-    for (const [itemId, need] of Object.entries(piece.cost)) {
-      if (this.inventory.countItem(itemId) < need) {
-        this.hud.addToast(`Missing ${ITEMS[itemId]?.name || itemId}`);
-        return;
+    if (!this.noCost) {
+      for (const [itemId, need] of Object.entries(piece.cost)) {
+        if (this.inventory.countItem(itemId) < need) {
+          this.hud.addToast(`Missing ${ITEMS[itemId]?.name || itemId}`);
+          return;
+        }
       }
-    }
-    for (const [itemId, need] of Object.entries(piece.cost)) {
-      this.inventory.removeItem(itemId, need);
+      for (const [itemId, need] of Object.entries(piece.cost)) {
+        this.inventory.removeItem(itemId, need);
+      }
     }
 
     const res = this.building.placePiece(
@@ -1547,6 +1897,11 @@ class ValheimGameApp {
 
   private computeContextPrompt(pos: { x: number; y: number; z: number }): string | null {
     if (this.player.activeShip) return "[E] Disembark Ship";
+
+    if (this.gmArena) {
+      const pad = this.gmArena.findNearestPad(pos.x, pos.z);
+      if (pad) return pad.prompt;
+    }
 
     for (let i = 0; i < this.player.gravestones.length; i++) {
       const g = this.player.gravestones[i];
@@ -1632,6 +1987,14 @@ class ValheimGameApp {
       this.player.activeShip = null;
       this.hud.addToast("Disembarked vessel");
       return;
+    }
+
+    if (this.gmArena) {
+      const pad = this.gmArena.findNearestPad(pos.x, pos.z);
+      if (pad) {
+        pad.onInteract();
+        return;
+      }
     }
 
     for (const g of this.player.gravestones) {
@@ -1919,8 +2282,11 @@ class ValheimGameApp {
       const pos = this.charPhysics.currPos;
       const [, biome] = this.streamer.sampler.sampleBiomeAndHeight(pos.x, pos.z);
       return JSON.stringify({
-        mode: "playing",
+        mode: this.isGmMap ? "gm_arena" : "playing",
         started: true,
+        isGmMap: this.isGmMap,
+        godMode: this.godMode,
+        noCost: this.noCost,
         modal: this.hud.activeModal,
         role: this.network.role,
         peerId: this.network.myPeerId,

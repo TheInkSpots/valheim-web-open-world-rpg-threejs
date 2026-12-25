@@ -183,6 +183,8 @@ export class CombatSystem {
         c.pos.z += forwardXZ.z * weapon.knockback * 0.14;
         if (comboMult >= 1.8 && c.hp > 0) {
           this.creatures.staggerCreature(c.netId, 1.5);
+        } else if (c.hp > 0) {
+          c.rig.playOneShot("Hit_Front");
         }
 
         const color = staggered ? "#ffd93b" : modifierLabel === "weak" ? "#ff9f3b" : modifierLabel === "resist" ? "#9ca3af" : "#ffffff";
@@ -213,6 +215,7 @@ export class CombatSystem {
           comboMult
         );
         const res = this.bossSystem.damageBoss(finalDamage);
+        if (!res.killed) b.rig.playOneShot("Hit_Front");
         this.spawnDamageNumber(
           b.pos.x,
           b.pos.y + 2.4,
@@ -232,58 +235,112 @@ export class CombatSystem {
       }
     }
 
-    // 3. Tree chopping & falling log splitting
-    const chopPower =
-      (weapon.chopDamage || (weapon.damageType === DamageType.Slash ? weapon.damage * 0.5 : 0)) *
-      player.stats.getStat("chopDamageMult");
-    if (chopPower > 0) {
-      for (const chunk of this.streamer.getAllDetailChunks()) {
-        for (const tree of chunk.trees) {
-          if (tree.chopped) continue;
-          if (Math.hypot(tree.data.x - hitX, tree.data.z - hitZ) <= weapon.range + 0.6) {
-            const felled = this.streamer.damageTree(tree, chopPower, forwardXZ.x, forwardXZ.z);
-            this.spawnDamageNumber(tree.data.x, tree.data.y + 2.2, tree.data.z, `${Math.round(chopPower)}`, "#b8e986");
-            this.audio.playSfx(felled ? "treefall" : "chop", tree.data);
-            player.stats.gainSkillXp(SkillId.WoodCutting, 2.5, player.status.restedSec > 0);
-            if (felled) {
-              player.inventory.addItem(tree.data.woodType, tree.data.qty);
-              player.inventory.addItem("resin", 2);
-              player.inventory.addItem("feathers", 2);
-              this.cameraRig.addTrauma(0.45);
-            }
-            landedHit = true;
+    // 3. Tree chopping & falling log splitting (Godot harvestable_node.gd tool-tier & axe bonus rules)
+    const isAxe = Boolean(weapon.chopDamage && weapon.chopDamage > 0);
+    const toolTier = weapon.toolTier ?? 0;
+    const rawChop = isAxe
+      ? (weapon.chopDamage! * 1.85) * player.stats.getStat("chopDamageMult")
+      : Math.max(4, weapon.damage * 0.4);
+    for (const chunk of this.streamer.getAllDetailChunks()) {
+      let hitTree = false;
+      for (const tree of chunk.trees) {
+        if (tree.chopped) continue;
+        if (Math.hypot(tree.data.x - hitX, tree.data.z - hitZ) <= weapon.range + 0.7) {
+          const reqTier = tree.data.requiredTier ?? 0;
+          if (reqTier > 0 && !isAxe) {
+            player.onToast?.(`Need an Axe to chop ${tree.data.kind.replace("_", " ")}!`);
+            hitTree = true;
             break;
           }
+          if (toolTier < reqTier) {
+            player.onToast?.(`Axe tier too low for ${tree.data.kind.replace("_", " ")}!`);
+            hitTree = true;
+            break;
+          }
+          if (!isAxe && reqTier === 0) {
+            player.onToast?.("Tip: Equip an Axe to chop trees much faster!");
+          }
+          const dealt = Math.round(rawChop);
+          const felled = this.streamer.damageTree(tree, dealt, forwardXZ.x, forwardXZ.z);
+          this.spawnDamageNumber(tree.data.x, tree.data.y + 2.2, tree.data.z, `${dealt}`, isAxe ? "#b8e986" : "#e5e5e5");
+          this.audio.playSfx(felled ? "treefall" : "chop", tree.data);
+          player.stats.gainSkillXp(SkillId.WoodCutting, 2.5, player.status.restedSec > 0);
+          if (felled) {
+            player.inventory.addItem(tree.data.woodType, tree.data.qty);
+            player.inventory.addItem("resin", 2);
+            player.inventory.addItem("feathers", 2);
+            this.cameraRig.addTrauma(0.45);
+          }
+          landedHit = true;
+          hitTree = true;
+          break;
+        }
+      }
+      if (hitTree) break;
+    }
+
+    // 3b. Split fallen logs with an Axe for bonus wood
+    if (isAxe) {
+      for (let i = this.streamer.fallingLogs.length - 1; i >= 0; i--) {
+        const log = this.streamer.fallingLogs[i];
+        const lp = log.body.translation();
+        if (Math.hypot(lp.x - hitX, lp.z - hitZ) <= weapon.range + 1.4) {
+          const dealt = Math.round(rawChop);
+          log.hp -= dealt;
+          this.spawnDamageNumber(lp.x, lp.y + 0.8, lp.z, `${dealt}`, "#b8e986");
+          this.audio.playSfx("chop", lp);
+          landedHit = true;
+          if (log.hp <= 0) {
+            player.inventory.addItem(log.woodType, Math.max(4, Math.round(log.qty * 0.6)));
+            this.scene.remove(log.mesh);
+            this.streamer.fallingLogs.splice(i, 1);
+            this.spawnDamageNumber(lp.x, lp.y + 1.2, lp.z, `+${Math.max(4, Math.round(log.qty * 0.6))} ${log.woodType}`, "#ffd166");
+          }
+          break;
         }
       }
     }
 
-    // 4. Pickaxe ore carving & terrain digging
-    if (weapon.pickaxeDamage && weapon.pickaxeDamage > 0) {
-      let carvedOre = false;
-      for (const chunk of this.streamer.getAllDetailChunks()) {
-        for (const ore of chunk.ores) {
-          if (ore.voxels.size === 0) continue;
-          if (Math.hypot(ore.data.originX - hitX, ore.data.originZ - hitZ) <= 4.5) {
-            const carved = this.streamer.carveOreAtPoint(ore, hitX, hitY, hitZ, 1.15);
-            if (carved > 0) {
-              carvedOre = true;
-              const yieldQty = Math.max(1, Math.min(3, Math.ceil(carved / 3)));
-              player.inventory.addItem(ore.data.oreKind, yieldQty);
-              player.inventory.addItem("stone", 1);
-              this.spawnDamageNumber(hitX, hitY + 0.5, hitZ, `+${yieldQty} ${ore.data.oreKind.replace("_", " ")}`, "#ffd166");
-              onOreCarveBroadcast?.(ore.data.zdoId, Math.round(hitX), Math.round(hitY), Math.round(hitZ), 115);
-              break;
-            }
+    // 4. Pickaxe ore/mineral mining & terrain digging (with Godot tool-tier checks)
+    const isPickaxe = Boolean(weapon.pickaxeDamage && weapon.pickaxeDamage > 0);
+    let carvedOre = false;
+    for (const chunk of this.streamer.getAllDetailChunks()) {
+      for (const ore of chunk.ores) {
+        if (ore.voxels.size === 0) continue;
+        if (Math.hypot(ore.data.originX - hitX, ore.data.originZ - hitZ) <= 4.2) {
+          const reqTier = ore.data.requiredTier ?? 1;
+          if (reqTier > 0 && !isPickaxe) {
+            player.onToast?.(`Need a Pickaxe to mine ${ore.data.oreKind.replace(/_/g, " ")}!`);
+            carvedOre = true;
+            break;
+          }
+          if (toolTier < reqTier) {
+            player.onToast?.(`Pickaxe tier too low for ${ore.data.oreKind.replace(/_/g, " ")}!`);
+            carvedOre = true;
+            break;
+          }
+          const carveR = isPickaxe ? 1.25 : 0.85;
+          const carved = this.streamer.carveOreAtPoint(ore, hitX, hitY, hitZ, carveR);
+          if (carved > 0) {
+            carvedOre = true;
+            const yieldQty = Math.max(1, Math.min(4, Math.ceil(carved / 2)));
+            player.inventory.addItem(ore.data.oreKind, yieldQty);
+            if (ore.data.oreKind !== "stone") player.inventory.addItem("stone", 1);
+            this.spawnDamageNumber(hitX, hitY + 0.5, hitZ, `+${yieldQty} ${ore.data.oreKind.replace(/_/g, " ")}`, "#ffd166");
+            onOreCarveBroadcast?.(ore.data.zdoId, Math.round(hitX), Math.round(hitY), Math.round(hitZ), Math.round(carveR * 100));
+            this.audio.playSfx("mine", playerPos);
+            player.stats.gainSkillXp(SkillId.Pickaxes, 2.5, player.status.restedSec > 0);
+            this.cameraRig.addTrauma(0.28);
+            return;
           }
         }
-        if (carvedOre) break;
       }
+      if (carvedOre) break;
+    }
 
-      if (!carvedOre) {
-        this.terrainEditor.applyEdit(hitX, hitZ, playerPos.y, "lower", 2.2);
-        player.inventory.addItem("stone", 1);
-      }
+    if (isPickaxe && !carvedOre) {
+      this.terrainEditor.applyEdit(hitX, hitZ, playerPos.y, "lower", 2.2);
+      player.inventory.addItem("stone", 1);
       this.audio.playSfx("mine", playerPos);
       player.stats.gainSkillXp(SkillId.Pickaxes, 2.5, player.status.restedSec > 0);
       this.cameraRig.addTrauma(0.28);

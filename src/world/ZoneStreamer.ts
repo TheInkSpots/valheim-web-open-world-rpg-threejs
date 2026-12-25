@@ -32,7 +32,7 @@ import {
 } from "../materials/TerrainMaterial";
 import { createOceanMaterial, OceanMaterialHandle } from "../materials/OceanMaterial";
 import { createFoliageCanopyMaterial } from "../materials/FoliageMaterial";
-import { FORSAKEN_BOSSES } from "../shared/gameData";
+import { BiomeId, FORSAKEN_BOSSES } from "../shared/gameData";
 
 export interface ActiveTreeState {
   data: ZoneTreePlacement;
@@ -62,6 +62,7 @@ export interface ActivePickupState {
   zoneKey: string;
   collected: boolean;
   instIdx: number;
+  glbMesh?: THREE.Object3D;
 }
 
 export interface ActiveOreState {
@@ -69,6 +70,7 @@ export interface ActiveOreState {
   zoneKey: string;
   voxels: Map<string, [number, number, number]>;
   mesh: THREE.InstancedMesh;
+  glbMesh?: THREE.Object3D;
 }
 
 export interface ZoneHeightDeltaRecord {
@@ -185,14 +187,21 @@ export class ZoneStreamer {
   private dummy = new THREE.Object3D();
   private colorTmp = new THREE.Color();
 
-  // 4 Global InstancedMeshes replacing 100 per-chunk InstancedMeshes (cuts WebGPU RenderObjects by ~96)
+  // 4 Global InstancedMeshes + 1 Global Grass Tuft InstancedMesh (1 draw call for all grass tufts!)
   private globalTrunkInst!: THREE.InstancedMesh;
   private globalBeechInst!: THREE.InstancedMesh;
   private globalPineInst!: THREE.InstancedMesh;
   private globalPickupInst!: THREE.InstancedMesh;
+  private globalGrassInst!: THREE.InstancedMesh;
+  private grassTuftGeo: THREE.BufferGeometry;
+  private grassTuftMat = new THREE.MeshStandardMaterial({
+    roughness: 0.92,
+    side: THREE.DoubleSide,
+  });
   private globalPropsDirty = false;
   private readonly MAX_GLOBAL_TREES = 560;
   private readonly MAX_GLOBAL_PICKUPS = 480;
+  private readonly MAX_GLOBAL_GRASS = 2000;
   private readonly HORIZON_RADIUS = 4; // 9x9 ring (576m x 576m) = 56 meshes vs 144
 
   constructor(
@@ -254,6 +263,18 @@ export class ZoneStreamer {
     this.globalPickupInst.count = 0;
     this.scene.add(this.globalPickupInst);
 
+    this.grassTuftGeo = this.buildGrassTuftGeometry();
+    this.globalGrassInst = new THREE.InstancedMesh(
+      this.grassTuftGeo,
+      this.grassTuftMat,
+      this.MAX_GLOBAL_GRASS
+    );
+    this.globalGrassInst.castShadow = false;
+    this.globalGrassInst.receiveShadow = true;
+    this.globalGrassInst.frustumCulled = false;
+    this.globalGrassInst.count = 0;
+    this.scene.add(this.globalGrassInst);
+
     this.oceanHandle = createOceanMaterial();
     const oceanGeo = new THREE.PlaneGeometry(460, 460, 64, 64);
     oceanGeo.rotateX(-Math.PI / 2);
@@ -264,6 +285,32 @@ export class ZoneStreamer {
 
     this.buildSacrificialStonesMonument();
     this.initWorkerPool();
+  }
+
+  private buildGrassTuftGeometry(): THREE.BufferGeometry {
+    // 3-blade curved tapered grass tuft (matches Godot TerrainChunk._get_grass_tuft_mesh)
+    const verts: number[] = [];
+    for (let i = 0; i < 3; i++) {
+      const yaw = (i * Math.PI * 2) / 3 + 0.25;
+      const fx = Math.cos(yaw);
+      const fz = Math.sin(yaw);
+      const sx = -fz;
+      const sz = fx;
+      const h = i === 0 ? 0.54 : i === 1 ? 0.46 : 0.4;
+      const lean = i === 0 ? 0.14 : 0.19;
+      const b0x = fx * 0.05;
+      const b0z = fz * 0.05;
+      const bl = [b0x - sx * 0.075, 0, b0z - sz * 0.075];
+      const br = [b0x + sx * 0.075, 0, b0z + sz * 0.075];
+      const ml = [b0x + fx * lean * 0.45 - sx * 0.048, h * 0.55, b0z + fz * lean * 0.45 - sz * 0.048];
+      const mr = [b0x + fx * lean * 0.45 + sx * 0.048, h * 0.55, b0z + fz * lean * 0.45 + sz * 0.048];
+      const tip = [b0x + fx * lean, h, b0z + fz * lean];
+      verts.push(...bl, ...br, ...mr, ...bl, ...mr, ...ml, ...ml, ...mr, ...tip);
+    }
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute("position", new THREE.Float32BufferAttribute(verts, 3));
+    geo.computeVertexNormals();
+    return geo;
   }
 
   private initWorkerPool(): void {
@@ -513,12 +560,12 @@ export class ZoneStreamer {
 
       for (let i = 0; i < chunk.pickups.length; i++) {
         const p = chunk.pickups[i];
-        if (p.collected || pickIdx >= this.MAX_GLOBAL_PICKUPS) continue;
+        if (p.collected || p.glbMesh || pickIdx >= this.MAX_GLOBAL_PICKUPS) continue;
         const d = p.data;
         const hex =
           d.item === "raspberry"
             ? 0xd62b3d
-            : d.item === "mushroom"
+            : d.item === "mushroom" || d.item === "red_mushroom"
               ? 0xd96426
               : d.item === "honey"
                 ? 0xf0be32
@@ -537,6 +584,37 @@ export class ZoneStreamer {
       }
     }
 
+    // Populate instanced 3-blade grass tufts across nearby detail chunks
+    let gIdx = 0;
+    const grassSample: [number, number] = [0, 0];
+    for (const chunk of this.detailChunks.values()) {
+      const originX = chunk.zoneX * ZONE_SIZE;
+      const originZ = chunk.zoneZ * ZONE_SIZE;
+      let s = ((chunk.zoneX * 73856093) ^ (chunk.zoneZ * 19349663) ^ this.seed) >>> 0;
+      for (let i = 0; i < 64 && gIdx < this.MAX_GLOBAL_GRASS; i++) {
+        s = (Math.imul(s, 1664525) + 1013904223) >>> 0;
+        const lx = 2 + ((s & 0xffff) / 65536) * (ZONE_SIZE - 4);
+        s = (Math.imul(s, 1664525) + 1013904223) >>> 0;
+        const lz = 2 + ((s & 0xffff) / 65536) * (ZONE_SIZE - 4);
+        const wx = originX + lx;
+        const wz = originZ + lz;
+        if (wx * wx + wz * wz < 196) continue; // keep Sacrificial Stones plaza clean
+        this.sampler.sampleBiomeAndHeightInto(wx, wz, grassSample as [number, BiomeId]);
+        const gy = grassSample[0];
+        const b = grassSample[1];
+        if (gy < 1.0 || b === 5 || b === 3 || b === 8) continue;
+        const sc = 0.8 + ((s >>> 16) / 65536) * 0.65;
+        this.dummy.position.set(wx, gy - 0.03, wz);
+        this.dummy.rotation.set(0, ((s >>> 8) & 255) * 0.025, 0);
+        this.dummy.scale.setScalar(sc);
+        this.dummy.updateMatrix();
+        this.globalGrassInst.setMatrixAt(gIdx, this.dummy.matrix);
+        const gHex = b === 4 ? 0xb89e48 : b === 1 ? 0x3b6331 : b === 2 ? 0x455234 : b === 6 ? 0x5c686e : 0x5c8f3d;
+        this.globalGrassInst.setColorAt(gIdx, this.colorTmp.setHex(gHex));
+        gIdx++;
+      }
+    }
+
     this.globalTrunkInst.count = tIdx;
     this.globalTrunkInst.instanceMatrix.needsUpdate = true;
     this.globalBeechInst.count = bIdx;
@@ -547,6 +625,11 @@ export class ZoneStreamer {
     this.globalPickupInst.instanceMatrix.needsUpdate = true;
     if (this.globalPickupInst.instanceColor) {
       this.globalPickupInst.instanceColor.needsUpdate = true;
+    }
+    this.globalGrassInst.count = gIdx;
+    this.globalGrassInst.instanceMatrix.needsUpdate = true;
+    if (this.globalGrassInst.instanceColor) {
+      this.globalGrassInst.instanceColor.needsUpdate = true;
     }
   }
 
@@ -829,16 +912,55 @@ export class ZoneStreamer {
       });
     }
 
+    const pickupGlbMap: Partial<Record<ZonePickupPlacement["item"], { path: string; scale: number }>> = {
+      raspberry: { path: "./assets/models/world/bushes/berry_bush.glb", scale: 0.95 },
+      blueberry: { path: "./assets/models/world/bushes/berry_bush.glb", scale: 0.95 },
+      cloudberry: { path: "./assets/models/world/bushes/berry_bush.glb", scale: 0.9 },
+      flax: { path: "./assets/models/world/bushes/flax_patch.glb", scale: 1.0 },
+      barley: { path: "./assets/models/world/bushes/barley_patch.glb", scale: 1.0 },
+      ancient_seed: { path: "./assets/models/world/bushes/ancient_sapling.glb", scale: 1.0 },
+      honey: { path: "./assets/models/buildings/processors/beehive.glb", scale: 0.75 },
+      withered_bone: { path: "./assets/models/world/rocks/bone_pile.glb", scale: 0.9 },
+      dragon_egg: { path: "./assets/models/world/rocks/dragon_nest.glb", scale: 0.9 },
+      jotunn_heart: { path: "./assets/models/world/rocks/jotunn_shrine.glb", scale: 0.9 },
+    };
+
     const livePickups = placements.pickups.filter((p) => !this.collectedPickupIds.has(p.zdoId));
     for (let i = 0; i < livePickups.length; i++) {
-      chunk.pickups.push({
-        data: livePickups[i],
+      const pData = livePickups[i];
+      const pState: ActivePickupState = {
+        data: pData,
         zoneKey: chunk.key,
         collected: false,
         instIdx: -1,
-      });
+      };
+      chunk.pickups.push(pState);
+      const glbSpec = pickupGlbMap[pData.item];
+      if (glbSpec) {
+        void cloneStaticGlb(glbSpec.path).then((glb) => {
+          if (!glb || pState.collected || !this.detailChunks.has(chunk.key)) return;
+          glb.position.set(pData.x, pData.y, pData.z);
+          glb.rotation.y = (pData.zdoId % 11) * 0.7;
+          glb.scale.setScalar(glbSpec.scale);
+          this.scene.add(glb);
+          pState.glbMesh = glb;
+          this.globalPropsDirty = true;
+        });
+      }
     }
     this.globalPropsDirty = true;
+
+    const oreGlbMap: Record<ZoneOrePlacement["oreKind"], string> = {
+      stone: "./assets/models/world/ores/ore_boulder.glb",
+      copper_ore: "./assets/models/world/ores/ore_boulder.glb",
+      tin_ore: "./assets/models/world/ores/ore_boulder.glb",
+      scrap_iron: "./assets/models/world/ores/ore_boulder.glb",
+      silver_ore: "./assets/models/world/ores/ore_boulder.glb",
+      black_metal_scrap: "./assets/models/world/ores/ore_boulder.glb",
+      black_marble: "./assets/models/world/ores/ore_boulder.glb",
+      flametal_ore: "./assets/models/world/ores/flametal_spire.glb",
+      frost_alloy: "./assets/models/world/ores/frost_glacier.glb",
+    };
 
     for (const ore of placements.ores) {
       const removed = this.carvedOreVoxels.get(ore.zdoId);
@@ -866,6 +988,16 @@ export class ZoneStreamer {
       const oreState: ActiveOreState = { data: ore, zoneKey: chunk.key, voxels, mesh: im };
       this.syncOreInstancedMesh(oreState);
       chunk.ores.push(oreState);
+
+      void cloneStaticGlb(oreGlbMap[ore.oreKind]).then((glb) => {
+        if (!glb || oreState.voxels.size === 0 || !this.detailChunks.has(chunk.key)) return;
+        glb.position.set(ore.originX, ore.originY - 0.15, ore.originZ);
+        glb.rotation.y = (ore.zdoId % 13) * 0.5;
+        glb.scale.setScalar(ore.oreKind === "copper_ore" ? 1.85 : 1.25);
+        this.scene.add(glb);
+        oreState.glbMesh = glb;
+        im.visible = false;
+      });
     }
 
     for (const alt of placements.altars) {
@@ -989,8 +1121,17 @@ export class ZoneStreamer {
     if (removedCount > 0) {
       this.syncOreInstancedMesh(ore);
       this.remountOrePhysics(ore);
+      if (ore.glbMesh) {
+        const remainRatio = Math.max(0.28, ore.voxels.size / Math.max(1, ore.data.gridCoords.length / 3));
+        const baseScale = ore.data.oreKind === "copper_ore" ? 1.85 : 1.25;
+        ore.glbMesh.scale.setScalar(baseScale * Math.cbrt(remainRatio));
+      }
       if (ore.voxels.size === 0) {
         this.scene.remove(ore.mesh);
+        if (ore.glbMesh) {
+          this.scene.remove(ore.glbMesh);
+          ore.glbMesh = undefined;
+        }
       }
     }
     return removedCount;
@@ -1004,7 +1145,20 @@ export class ZoneStreamer {
   ): boolean {
     if (tree.chopped) return false;
     tree.hp -= dmg;
-    if (tree.hp > 0) return false;
+    if (tree.hp > 0) {
+      // Crisp hit-shake feedback matching Godot harvestable_node.gd
+      if (tree.glbMesh) {
+        const m = tree.glbMesh;
+        m.rotation.z = 0.09;
+        setTimeout(() => {
+          if (!tree.chopped && tree.glbMesh === m) m.rotation.z = -0.05;
+        }, 55);
+        setTimeout(() => {
+          if (!tree.chopped && tree.glbMesh === m) m.rotation.z = 0;
+        }, 115);
+      }
+      return false;
+    }
 
     tree.chopped = true;
     this.choppedTreeIds.add(tree.data.zdoId);
@@ -1062,6 +1216,10 @@ export class ZoneStreamer {
     if (p.collected) return false;
     p.collected = true;
     this.collectedPickupIds.add(p.data.zdoId);
+    if (p.glbMesh) {
+      this.scene.remove(p.glbMesh);
+      p.glbMesh = undefined;
+    }
     this.globalPropsDirty = true;
     return true;
   }
@@ -1091,12 +1249,22 @@ export class ZoneStreamer {
         t.collider = null;
       }
     }
+    for (const p of chunk.pickups) {
+      if (p.glbMesh) {
+        this.scene.remove(p.glbMesh);
+        p.glbMesh = undefined;
+      }
+    }
     if (chunk.lodStep === 1) {
       this.globalPropsDirty = true;
     }
     for (const o of chunk.ores) {
       this.scene.remove(o.mesh);
       o.mesh.dispose();
+      if (o.glbMesh) {
+        this.scene.remove(o.glbMesh);
+        o.glbMesh = undefined;
+      }
     }
     for (const a of chunk.altars) {
       this.scene.remove(a.mesh);
@@ -1117,11 +1285,20 @@ export class ZoneStreamer {
     for (const c of this.horizonChunks.values()) this.unloadChunk(c);
     this.detailChunks.clear();
     this.horizonChunks.clear();
-    this.scene.remove(this.globalTrunkInst, this.globalBeechInst, this.globalPineInst, this.globalPickupInst);
+    this.scene.remove(
+      this.globalTrunkInst,
+      this.globalBeechInst,
+      this.globalPineInst,
+      this.globalPickupInst,
+      this.globalGrassInst
+    );
     this.globalTrunkInst.dispose();
     this.globalBeechInst.dispose();
     this.globalPineInst.dispose();
     this.globalPickupInst.dispose();
+    this.globalGrassInst.dispose();
+    this.grassTuftGeo.dispose();
+    this.grassTuftMat.dispose();
     this.trunkGeo.dispose();
     this.canopyGeo.dispose();
     this.fallingLogGeo.dispose();

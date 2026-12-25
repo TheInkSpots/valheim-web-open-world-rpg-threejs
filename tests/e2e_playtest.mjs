@@ -118,8 +118,11 @@ async function run() {
     console.log("GLTF ANIM PROBE:", JSON.stringify(animProbe));
     if (!animProbe.mixerAdvanced) throw new Error("viking.glb AnimationMixer did not advance");
 
-    // Move & eat 1st food (raspberry on slot 3)
+    // Verify Godot starter kit + move & eat 1st food (raspberry on slot 5)
     const beforeState = JSON.parse(await page.evaluate(() => window.render_game_to_text()));
+    if (beforeState.wood < 16 || beforeState.stone < 6 || beforeState.raspberry < 5) {
+      throw new Error(`Starter kit mismatch: ${JSON.stringify(beforeState)}`);
+    }
     await page.keyboard.down("KeyW");
     await page.waitForFunction(
       (b) => {
@@ -130,7 +133,7 @@ async function run() {
       { timeout: 10000 }
     );
     await page.keyboard.up("KeyW");
-    await page.keyboard.press("Digit3");
+    await page.keyboard.press("Digit5");
 
     await page.waitForFunction(() => JSON.parse(window.render_game_to_text()).foodCount === 1);
     const movedState = JSON.parse(await page.evaluate(() => window.render_game_to_text()));
@@ -138,6 +141,26 @@ async function run() {
       throw new Error("Food buff did not increase maxHp");
     }
     await page.screenshot({ path: resolve(SCREENSHOT_DIR, "02-meadows-play.png") });
+
+    // Verify [B] Build Menu (All/Structure/Crafting/Furniture/Ships + Blender icons + material pills)
+    await page.keyboard.press("KeyB");
+    await page.waitForSelector("[data-piece='workbench']", { state: "visible" });
+    await page.screenshot({ path: resolve(SCREENSHOT_DIR, "03-build-menu.png") });
+    await page.click("#btn-close-build");
+
+    // Verify [M] Topographic World Map (10km disc, hillshading, contours, snow hills, zoom)
+    await page.keyboard.press("KeyM");
+    await page.waitForSelector("#world-map-canvas", { state: "visible" });
+    await page.click("#btn-map-in");
+    await page.waitForTimeout(150);
+    await page.screenshot({ path: resolve(SCREENSHOT_DIR, "04-world-map.png") });
+    await page.click("#btn-close-map");
+
+    // Verify [Esc] Pause Menu UI
+    await page.keyboard.press("Escape");
+    await page.waitForSelector("#btn-exit-menu", { state: "visible" });
+    await page.screenshot({ path: resolve(SCREENSHOT_DIR, "05-esc-pause.png") });
+    await page.click("#btn-resume");
 
     // Grant gathering materials & craft Stone Axe + Hammer via Tab UI, chop tree, build shelter & fire
     await page.evaluate(() => {
@@ -239,6 +262,25 @@ async function run() {
       throw new Error(`Persistence lost buildings/ships: ${JSON.stringify(reloadedState)}`);
     }
     console.log("SINGLEPLAYER + PERSISTENCE STATE:", JSON.stringify(reloadedState));
+
+    // Verify Save & Exit to Main Menu -> GM Test Map + GM Console
+    await page.keyboard.press("Escape");
+    await page.waitForSelector("#btn-exit-menu", { state: "visible" });
+    await page.click("#btn-exit-menu");
+    await page.waitForSelector("#btn-gm-test-map", { state: "visible" });
+    await page.click("#btn-gm-test-map");
+    await page.waitForFunction(() => JSON.parse(window.render_game_to_text()).isGmMap === true);
+    await page.waitForTimeout(700);
+    await page.screenshot({ path: resolve(SCREENSHOT_DIR, "06-gm-test-map.png") });
+    await page.keyboard.press("F5");
+    await page.waitForSelector("#gm-cmd-input", { state: "visible" });
+    await page.click("[data-gm-quick='god']");
+    await page.click("[data-gm-quick='nocost']");
+    const gmState = JSON.parse(await page.evaluate(() => window.render_game_to_text()));
+    if (!gmState.godMode || !gmState.noCost) {
+      throw new Error(`GM console commands failed: ${JSON.stringify(gmState)}`);
+    }
+    console.log("GM TEST MAP + CONSOLE PASSED:", JSON.stringify(gmState));
     await context1.close();
 
     // ------------------------------------------------------------------

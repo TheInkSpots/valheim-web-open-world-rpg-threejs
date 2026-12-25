@@ -12,6 +12,7 @@ export interface CachedAsset {
 const loader = new GLTFLoader();
 const assetCache = new Map<string, Promise<CachedAsset | null>>();
 let sharedHumanoidClipsPromise: Promise<THREE.AnimationClip[]> | null = null;
+let sharedQuadrupedClipsPromise: Promise<THREE.AnimationClip[]> | null = null;
 
 function canFetchInEnv(): boolean {
   return typeof window !== "undefined" && typeof fetch === "function";
@@ -77,6 +78,15 @@ export function getSharedHumanoidClips(): Promise<THREE.AnimationClip[]> {
   return sharedHumanoidClipsPromise;
 }
 
+export function getSharedQuadrupedClips(): Promise<THREE.AnimationClip[]> {
+  if (!sharedQuadrupedClipsPromise) {
+    sharedQuadrupedClipsPromise = loadGlbAsset("./assets/models/creatures/boar.glb").then(
+      (a) => a?.animations ?? []
+    );
+  }
+  return sharedQuadrupedClipsPromise;
+}
+
 export type SocketName = "rightHand" | "leftHand" | "head";
 
 const SOCKET_BONE_CANDIDATES: Record<SocketName, string[]> = {
@@ -111,6 +121,10 @@ export class AnimatedCharacterRig {
   private sockets = new Map<SocketName, THREE.Group>();
   private equippedPaths = new Map<SocketName, string>();
   private pendingEquip = new Map<SocketName, string>();
+  private procPhase = Math.random() * Math.PI * 2;
+  private procActionTimer = 0;
+  private procActionKind: "none" | "attack" | "hit" | "death" = "none";
+  private useGltfMode = true;
   private disposed = false;
 
   constructor(
@@ -170,10 +184,22 @@ export class AnimatedCharacterRig {
       }
     }
 
-    // Bind animations (native clips, or shared humanoid clips if skeleton matches)
+    // Bind animations (native clips, or shared humanoid/quadruped clips if skeleton matches)
     let clips = asset.animations;
-    if (clips.length === 0 && this.options.reuseHumanoidClips && this.sockets.has("rightHand")) {
-      clips = await getSharedHumanoidClips();
+    if (clips.length === 0 && this.options.reuseHumanoidClips) {
+      if (this.sockets.has("rightHand")) {
+        clips = await getSharedHumanoidClips();
+      } else {
+        // Quadruped GLBs (deer, neck, eikthyr) share boar.glb bone naming where applicable
+        const qClips = await getSharedQuadrupedClips();
+        const boneNames = new Set<string>();
+        cloned.traverse((o) => {
+          if (o.name) boneNames.add(o.name);
+        });
+        if (qClips.some((c) => c.tracks.some((t) => boneNames.has(t.name.split(".")[0])))) {
+          clips = qClips;
+        }
+      }
     }
     if (clips.length > 0 && !this.disposed) {
       this.mixer = new THREE.AnimationMixer(cloned);
@@ -185,6 +211,7 @@ export class AnimatedCharacterRig {
     }
 
     this.loaded = true;
+    this.setUseGltf(this.useGltfMode);
 
     // Apply any equipment requested before GLB finished loading
     for (const [sock, path] of this.pendingEquip.entries()) {
@@ -237,13 +264,33 @@ export class AnimatedCharacterRig {
     this.currentLoco = resolved;
   }
 
+  public setUseGltf(useGltf: boolean): void {
+    this.useGltfMode = useGltf;
+    if (this.glbRoot) this.glbRoot.visible = useGltf;
+    if (this.fallbackGroup) this.fallbackGroup.visible = !useGltf || !this.loaded;
+  }
+
   public playOneShot(clipName: string, fadeSec = 0.08): void {
-    if (!this.mixer) return;
-    const action = this.actions.get(clipName);
-    if (!action) return;
+    const fallbackName =
+      clipName === "Attack_Heavy" && !this.actions.has(clipName) ? "Attack_1" : clipName;
+    const action = this.mixer ? this.actions.get(fallbackName) : undefined;
+    if (!action) {
+      // Procedural motion fallback for creatures/bosses lacking this clip
+      if (clipName.startsWith("Attack")) {
+        this.procActionKind = "attack";
+        this.procActionTimer = 0.42;
+      } else if (clipName.startsWith("Hit")) {
+        this.procActionKind = "hit";
+        this.procActionTimer = 0.38;
+      } else if (clipName === "Death") {
+        this.procActionKind = "death";
+        this.procActionTimer = 1.2;
+      }
+      return;
+    }
     action.reset();
     action.setLoop(THREE.LoopOnce, 1);
-    action.clampWhenFinished = false;
+    action.clampWhenFinished = clipName === "Death";
     action.enabled = true;
     action.setEffectiveWeight(1);
     action.play();
@@ -265,40 +312,76 @@ export class AnimatedCharacterRig {
     blocking?: boolean;
     bowAiming?: boolean;
   } = {}): void {
-    if (!this.mixer) return;
+    this.procPhase += dt * (speed > 0.35 ? 6.5 + Math.min(4.5, speed * 0.7) : 2.1);
 
-    if (this.activeOneShot) {
-      this.oneShotRemaining -= dt;
-      if (this.oneShotRemaining <= 0) {
-        const curLoco = this.currentLoco ? this.actions.get(this.currentLoco) : undefined;
-        if (curLoco) {
-          curLoco.reset().play();
-          this.activeOneShot.crossFadeTo(curLoco, 0.14, false);
-        } else {
-          this.activeOneShot.fadeOut(0.14);
+    if (this.mixer) {
+      if (this.activeOneShot) {
+        this.oneShotRemaining -= dt;
+        if (this.oneShotRemaining <= 0) {
+          const curLoco = this.currentLoco ? this.actions.get(this.currentLoco) : undefined;
+          if (curLoco) {
+            curLoco.reset().play();
+            this.activeOneShot.crossFadeTo(curLoco, 0.14, false);
+          } else {
+            this.activeOneShot.fadeOut(0.14);
+          }
+          this.activeOneShot = null;
         }
-        this.activeOneShot = null;
+      } else {
+        let desired = "Idle";
+        if (opts.swimming) {
+          desired = speed > 0.35 ? "Swim_Move" : "Swim_Idle";
+        } else if (opts.bowAiming && this.actions.has("Bow_Draw")) {
+          desired = "Bow_Draw";
+        } else if (opts.blocking && this.actions.has("Block_Hold") && speed < 0.5) {
+          desired = "Block_Hold";
+        } else if (speed > 0.35) {
+          if (opts.sneaking && this.actions.has("Sneak_Walk")) desired = "Sneak_Walk";
+          else if (opts.sprinting || speed > 6.6) desired = "Sprint";
+          else if (speed > 3.2) desired = "Run";
+          else desired = "Walk";
+        } else if (opts.sneaking && this.actions.has("Sneak_Idle")) {
+          desired = "Sneak_Idle";
+        }
+        this.playLocomotion(desired, 0.16);
       }
-    } else {
-      let desired = "Idle";
-      if (opts.swimming) {
-        desired = speed > 0.35 ? "Swim_Move" : "Swim_Idle";
-      } else if (opts.bowAiming && this.actions.has("Bow_Draw")) {
-        desired = "Bow_Draw";
-      } else if (opts.blocking && this.actions.has("Block_Hold") && speed < 0.5) {
-        desired = "Block_Hold";
-      } else if (speed > 0.35) {
-        if (opts.sneaking && this.actions.has("Sneak_Walk")) desired = "Sneak_Walk";
-        else if (opts.sprinting || speed > 6.6) desired = "Sprint";
-        else if (speed > 3.2) desired = "Run";
-        else desired = "Walk";
-      } else if (opts.sneaking && this.actions.has("Sneak_Idle")) {
-        desired = "Sneak_Idle";
-      }
-      this.playLocomotion(desired, 0.16);
+
+      this.mixer.update(dt);
     }
 
-    this.mixer.update(dt);
+    // Procedural locomotion & action accent for 0-clip / 2-clip rigs (matches Godot procedural_motion.gd)
+    const hasWalkClip = this.actions.has("Walk") || this.actions.has("Run");
+    if (this.procActionTimer > 0) {
+      this.procActionTimer = Math.max(0, this.procActionTimer - dt);
+      const t = this.procActionTimer;
+      if (this.procActionKind === "attack") {
+        const lunge = Math.sin((1 - t / 0.42) * Math.PI);
+        this.root.position.set(0, lunge * 0.12, -lunge * 0.38);
+        this.root.rotation.set(-lunge * 0.35, 0, 0);
+      } else if (this.procActionKind === "hit") {
+        this.root.position.set(0, 0, 0);
+        this.root.rotation.set(0.24 * (t / 0.38), 0, Math.sin(t * 48) * 0.2);
+      } else if (this.procActionKind === "death") {
+        const p = 1 - t / 1.2;
+        this.root.rotation.set(0, 0, Math.min(1, p * 1.4) * (Math.PI * 0.48));
+        this.root.position.set(0, 0.25 * Math.min(1, p * 1.4), 0);
+      }
+      if (this.procActionTimer === 0 && this.procActionKind !== "death") {
+        this.procActionKind = "none";
+        this.root.position.set(0, 0, 0);
+        this.root.rotation.set(0, 0, 0);
+      }
+    } else if (!hasWalkClip) {
+      if (speed > 0.35) {
+        const bob = Math.abs(Math.sin(this.procPhase)) * 0.11;
+        const tilt = Math.sin(this.procPhase) * 0.08;
+        this.root.position.set(0, bob, 0);
+        this.root.rotation.set(0.05, 0, tilt);
+      } else {
+        this.root.position.set(0, Math.sin(this.procPhase) * 0.025, 0);
+        this.root.rotation.set(0, 0, 0);
+      }
+    }
   }
 
   public dispose(): void {
