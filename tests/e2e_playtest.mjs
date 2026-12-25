@@ -347,6 +347,97 @@ async function run() {
     if (!gmState.godMode || !gmState.noCost) {
       throw new Error(`GM console commands failed: ${JSON.stringify(gmState)}`);
     }
+    await page.click("#btn-close-gm"); // Close GM console
+    await page.waitForFunction(() => JSON.parse(window.render_game_to_text()).modal === "none");
+
+    // Verify Bow Aiming: Zoom-in FOV + shoulder offset + nocked arrow glow + HUD tension bar + parabolic luminous arrow trajectory
+    const bowSetup = await page.evaluate(() => {
+      const app = window.__VALHEIM_DEBUG__.getApp();
+      const bowIdx = app.inventory.slots.findIndex((s) => s?.itemId === "crude_bow");
+      if (bowIdx < 0) {
+        app.inventory.addItem("crude_bow", 1);
+      }
+      const idx = app.inventory.slots.findIndex((s) => s?.itemId === "crude_bow");
+      app.inventory.selectHotbar(idx);
+      if (app.inventory.countItem("wood_arrow") < 5) app.inventory.addItem("wood_arrow", 10);
+      app.cameraRig.pitch = 0.02;
+      app.cameraRig.yaw = 0;
+      return {
+        baseFov: app.gameRenderer.camera.fov,
+        arrowsBefore: app.inventory.countItem("wood_arrow"),
+        equipped: app.inventory.equippedWeaponId,
+      };
+    });
+    if (bowSetup.equipped !== "crude_bow") {
+      throw new Error(`Expected crude_bow equipped, got ${bowSetup.equipped}`);
+    }
+    await page.mouse.move(640, 360);
+    await page.mouse.down({ button: "left" });
+    await page.waitForFunction(
+      () => {
+        const app = window.__VALHEIM_DEBUG__.getApp();
+        return app.combat.bowDrawing && app.combat.bowCharge >= 0.85 && app.gameRenderer.camera.fov < 44;
+      },
+      null,
+      { timeout: 10000 }
+    );
+    const aimCheck = await page.evaluate(() => {
+      const app = window.__VALHEIM_DEBUG__.getApp();
+      const bar = document.querySelector("#bow-bar-wrap");
+      return {
+        bowDrawing: app.combat.bowDrawing,
+        bowCharge: app.combat.bowCharge,
+        zoomedFov: app.gameRenderer.camera.fov,
+        nockedVisible: app.player.nockedArrowGroup.visible,
+        barVisible: bar ? !bar.classList.contains("hidden") : false,
+      };
+    });
+    if (!aimCheck.bowDrawing || aimCheck.bowCharge < 0.85 || aimCheck.zoomedFov >= 44 || !aimCheck.nockedVisible || !aimCheck.barVisible) {
+      throw new Error(`Bow aim zoom/visual check failed: baseFov=${bowSetup.baseFov}, check=${JSON.stringify(aimCheck)}`);
+    }
+    await page.screenshot({ path: resolve(SCREENSHOT_DIR, "09-bow-aim.png") });
+
+    // Release LMB to fire arrow -> verify parabolic luminous trajectory + PointLight + ammo decrement
+    await page.mouse.up({ button: "left" });
+    await page.waitForFunction(() => window.__VALHEIM_DEBUG__.getApp().combat.projectiles.length >= 1, null, { timeout: 4000 });
+    await page.screenshot({ path: resolve(SCREENSHOT_DIR, "10-bow-arrow-flight.png") });
+    const shotCheck1 = await page.evaluate(() => {
+      const app = window.__VALHEIM_DEBUG__.getApp();
+      const p = app.combat.projectiles[0];
+      return {
+        count: app.combat.projectiles.length,
+        arrowsAfter: app.inventory.countItem("wood_arrow"),
+        hasTrail: Boolean(p?.trailMesh),
+        hasGlowLight: Boolean(p?.mesh?.children?.some((c) => c.isPointLight)),
+        pos: p ? { ...p.pos } : null,
+        vel: p ? { ...p.vel } : null,
+        gravity: p?.gravity ?? 0,
+      };
+    });
+    await page.waitForFunction(
+      (prevVy) => {
+        const p = window.__VALHEIM_DEBUG__.getApp().combat.projectiles[0];
+        return !p || p.vel.y < prevVy - 0.1;
+      },
+      shotCheck1.vel.y,
+      { timeout: 4000 }
+    );
+    const shotCheck2 = await page.evaluate(() => {
+      const app = window.__VALHEIM_DEBUG__.getApp();
+      const p = app.combat.projectiles[0];
+      return p ? { pos: { ...p.pos }, vel: { ...p.vel } } : { impacted: true };
+    });
+    if (
+      shotCheck1.count < 1 ||
+      shotCheck1.arrowsAfter !== bowSetup.arrowsBefore - 1 ||
+      !shotCheck1.hasTrail ||
+      !shotCheck1.hasGlowLight ||
+      !shotCheck1.pos ||
+      (!shotCheck2.impacted && shotCheck2.vel.y >= shotCheck1.vel.y)
+    ) {
+      throw new Error(`Bow trajectory check failed: s1=${JSON.stringify(shotCheck1)}, s2=${JSON.stringify(shotCheck2)}`);
+    }
+    console.log("BOW AIM ZOOM + LIGHT + TRAJECTORY PASSED:", JSON.stringify({ aimCheck, shotCheck1, shotCheck2 }));
     console.log("GM TEST MAP + CONSOLE PASSED:", JSON.stringify(gmState));
     await context1.close();
 

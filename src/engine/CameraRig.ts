@@ -16,6 +16,13 @@ export class CameraRig {
   public shakeStrength = 0.7;
   public reduceFlashing = false;
 
+  // Bow aim over-the-shoulder zoom & FOV narrowing (matches Godot player_controller.gd _update_aim_camera)
+  private baseFov = 68;
+  private curFov = 68;
+  private curSpringDist = 6.2;
+  private curShoulderX = 0;
+  private curPivotY = 1.45;
+
   private focus = new THREE.Vector3(0, 10, 4);
   private trauma = 0;
   private shakeClock = 0;
@@ -29,6 +36,9 @@ export class CameraRig {
     private camera: THREE.PerspectiveCamera
   ) {
     this.occludeRay = new R.Ray({ x: 0, y: 0, z: 0 }, { x: 0, y: 0, z: 1 });
+    this.baseFov = camera.fov || 68;
+    this.curFov = this.baseFov;
+    this.curSpringDist = this.distance;
   }
 
   public addYawPitch(dyaw: number, dpitch: number): void {
@@ -69,12 +79,36 @@ export class CameraRig {
     this.focus.set(targetPos.x, targetPos.y + 1.45, targetPos.z);
   }
 
-  public update(realDt: number, targetPos: { x: number; y: number; z: number }): void {
+  public update(
+    realDt: number,
+    targetPos: { x: number; y: number; z: number },
+    aimOpts?: { aiming: boolean; charge01: number }
+  ): void {
+    const aiming = Boolean(aimOpts?.aiming);
+    const chargeT = aiming ? Math.min(1, Math.max(0, 0.45 + (aimOpts?.charge01 ?? 0) * 0.55)) : 0;
+    const aimK = 1 - Math.exp(-(aiming ? 11.0 : 9.0) * realDt);
+
+    const targetSpring = aiming ? this.distance + (1.65 - this.distance) * chargeT : this.distance;
+    const targetFov = aiming ? this.baseFov + (36.0 - this.baseFov) * chargeT : this.baseFov;
+    const targetShoulderX = aiming ? 0.62 : 0.0;
+    const targetPivotY = aiming ? 1.68 : 1.45;
+
+    this.curSpringDist += (targetSpring - this.curSpringDist) * aimK;
+    this.curShoulderX += (targetShoulderX - this.curShoulderX) * aimK;
+    this.curPivotY += (targetPivotY - this.curPivotY) * aimK;
+    this.curFov += (targetFov - this.curFov) * aimK;
+    if (Math.abs(this.camera.fov - this.curFov) > 0.02) {
+      this.camera.fov = this.curFov;
+      this.camera.updateProjectionMatrix();
+    }
+
     // Frame-rate independent exponential smoothing (camera-systems Pattern 2)
     const t = 1 - Math.exp(-14 * realDt);
-    const goalX = targetPos.x;
-    const goalY = targetPos.y + 1.45;
-    const goalZ = targetPos.z;
+    const rightX = Math.cos(this.yaw);
+    const rightZ = -Math.sin(this.yaw);
+    const goalX = targetPos.x + rightX * this.curShoulderX;
+    const goalY = targetPos.y + this.curPivotY;
+    const goalZ = targetPos.z + rightZ * this.curShoulderX;
     this.focus.x += (goalX - this.focus.x) * t;
     this.focus.y += (goalY - this.focus.y) * t;
     this.focus.z += (goalZ - this.focus.z) * t;
@@ -84,7 +118,7 @@ export class CameraRig {
     const dirY = -Math.sin(this.pitch);
     const dirZ = Math.cos(this.yaw) * cosPitch;
 
-    let actualDist = this.distance;
+    let actualDist = this.curSpringDist;
     this.occludeRay.origin.x = this.focus.x;
     this.occludeRay.origin.y = this.focus.y;
     this.occludeRay.origin.z = this.focus.z;
@@ -93,7 +127,7 @@ export class CameraRig {
     this.occludeRay.dir.z = dirZ;
     const hit = this.world.castRay(
       this.occludeRay,
-      this.distance,
+      this.curSpringDist,
       true,
       undefined,
       CAM_OCCLUDE_FILTER

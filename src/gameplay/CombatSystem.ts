@@ -11,14 +11,25 @@ import { CameraRig } from "../engine/CameraRig";
 import { AudioEngine } from "../engine/AudioEngine";
 
 export interface ActiveProjectile {
-  mesh: THREE.Mesh;
+  mesh: THREE.Object3D;
+  trailMesh?: THREE.Mesh;
   pos: { x: number; y: number; z: number };
   vel: { x: number; y: number; z: number };
   gravity: number;
   damage: number;
   damageType: DamageType;
   isFireball: boolean;
+  isVisualOnly?: boolean;
+  colorHex: number;
   ttl: number;
+}
+
+interface ImpactFlash {
+  mesh: THREE.Mesh;
+  mat: THREE.MeshBasicMaterial;
+  age: number;
+  maxAge: number;
+  maxScale: number;
 }
 
 export interface FloatingDamageNumber {
@@ -34,6 +45,7 @@ export interface FloatingDamageNumber {
 export class CombatSystem {
   public projectiles: ActiveProjectile[] = [];
   public floatingNumbers: FloatingDamageNumber[] = [];
+  private impactFlashes: ImpactFlash[] = [];
   private nextFloatId = 1;
 
   public comboStep = 0; // 0, 1, 2 (3rd hit = 2x)
@@ -41,6 +53,7 @@ export class CombatSystem {
   private attackCooldown = 0;
   public bowDrawing = false;
   public bowCharge = 0;
+  public flatGroundY: number | null = null;
 
   // Network hooks for Guest -> Host authoritative bot damage/parry (matches Godot pack_damage_data)
   public isAuthorityFn: () => boolean = () => true;
@@ -59,12 +72,41 @@ export class CombatSystem {
     sourceName: string;
   }) => void;
   public onNetworkEnemyParry?: (netId: number, duration: number) => void;
+  public onProjectileSpawned?: (
+    origin: { x: number; y: number; z: number },
+    vel: { x: number; y: number; z: number },
+    gravScale: number,
+    colorRgb: [number, number, number],
+    aoeRadius: number
+  ) => void;
 
-  // Shared projectile geometries & materials (zero GPU buffer leaks)
+  // Shared projectile geometries & materials (matches Godot projectile.gd composite arrow + luminous trail + impact flash)
   private fireballGeo = new THREE.SphereGeometry(0.28, 8, 8);
-  private arrowGeo = new THREE.CylinderGeometry(0.04, 0.04, 0.75, 5);
+  private arrowShaftGeo = new THREE.CylinderGeometry(0.028, 0.028, 1.04, 6);
+  private arrowHeadGeo = new THREE.ConeGeometry(0.068, 0.24, 4);
+  private arrowFletchGeo = new THREE.PlaneGeometry(0.22, 0.22);
+  private trailGeo: THREE.BufferGeometry;
+  private flashGeo = new THREE.SphereGeometry(0.18, 8, 6);
   private fireballMat = new THREE.MeshBasicMaterial({ color: 0xff6224 });
-  private arrowMat = new THREE.MeshBasicMaterial({ color: 0xe3d2b4 });
+  private arrowShaftMat = new THREE.MeshStandardMaterial({
+    color: 0xffcf6e,
+    emissive: 0xffb338,
+    emissiveIntensity: 1.25,
+    roughness: 0.35,
+  });
+  private arrowFletchMat = new THREE.MeshBasicMaterial({
+    color: 0xffe9b0,
+    side: THREE.DoubleSide,
+  });
+  private trailMat = new THREE.MeshBasicMaterial({
+    color: 0xffd578,
+    transparent: true,
+    opacity: 0.85,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
+    side: THREE.DoubleSide,
+    vertexColors: true,
+  });
 
   constructor(
     private scene: THREE.Scene,
@@ -74,7 +116,307 @@ export class CombatSystem {
     private bossSystem: BossSystem,
     private cameraRig: CameraRig,
     private audio: AudioEngine
-  ) {}
+  ) {
+    this.trailGeo = this.buildTrailGeometry();
+  }
+
+  private buildTrailGeometry(): THREE.BufferGeometry {
+    // Crossed tapered ribbon extending 3.0m behind arrow tail (-Z, since Three.js lookAt points +Z forward!)
+    const pos: number[] = [];
+    const col: number[] = [];
+    const wH = 0.11;
+    const wM = 0.065;
+    const wT = 0.012;
+    const z0 = -0.05;
+    const zm = -1.05;
+    const z1 = -3.05;
+    const pushTri = (a: number[], b: number[], c: number[], ca: number[], cb: number[], cc: number[]) => {
+      pos.push(...a, ...b, ...c);
+      col.push(...ca, ...cb, ...cc);
+    };
+    const cH = [1.0, 0.98, 0.88];
+    const cM = [0.75, 0.62, 0.34];
+    const cT = [0.05, 0.03, 0.01];
+    // Horizontal ribbon
+    pushTri([-wH, 0, z0], [wH, 0, z0], [wM, 0, zm], cH, cH, cM);
+    pushTri([-wH, 0, z0], [wM, 0, zm], [-wM, 0, zm], cH, cM, cM);
+    pushTri([-wM, 0, zm], [wM, 0, zm], [wT, 0, z1], cM, cM, cT);
+    pushTri([-wM, 0, zm], [wT, 0, z1], [-wT, 0, z1], cM, cT, cT);
+    // Vertical ribbon
+    pushTri([0, -wH, z0], [0, wH, z0], [0, wM, zm], cH, cH, cM);
+    pushTri([0, -wH, z0], [0, wM, zm], [0, -wM, zm], cH, cM, cM);
+    pushTri([0, -wM, zm], [0, wM, zm], [0, wT, z1], cM, cM, cT);
+    pushTri([0, -wM, zm], [0, wT, z1], [0, -wT, z1], cM, cT, cT);
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute("position", new THREE.Float32BufferAttribute(pos, 3));
+    geo.setAttribute("color", new THREE.Float32BufferAttribute(col, 3));
+    return geo;
+  }
+
+  private buildArrowVisual(isFireball: boolean, colorHex = 0xffc75c): { root: THREE.Object3D; trail?: THREE.Mesh } {
+    if (isFireball) {
+      const grp = new THREE.Group();
+      const orb = new THREE.Mesh(this.fireballGeo, this.fireballMat);
+      grp.add(orb);
+      const glow = new THREE.PointLight(0xff6b24, 6.0, 6.5);
+      grp.add(glow);
+      return { root: grp };
+    }
+    // Oriented with tip along +Z so Three.js Object3D.lookAt(pos + vel) aligns nose directly along trajectory!
+    const root = new THREE.Group();
+    const shaft = new THREE.Mesh(this.arrowShaftGeo, this.arrowShaftMat);
+    shaft.rotation.x = Math.PI / 2;
+    root.add(shaft);
+
+    const head = new THREE.Mesh(this.arrowHeadGeo, this.arrowShaftMat);
+    head.rotation.x = Math.PI / 2;
+    head.position.z = 0.6;
+    root.add(head);
+
+    const fletch1 = new THREE.Mesh(this.arrowFletchGeo, this.arrowFletchMat);
+    fletch1.position.z = -0.45;
+    fletch1.rotation.y = Math.PI / 2;
+    root.add(fletch1);
+    const fletch2 = new THREE.Mesh(this.arrowFletchGeo, this.arrowFletchMat);
+    fletch2.position.z = -0.45;
+    fletch2.rotation.x = Math.PI / 2;
+    root.add(fletch2);
+
+    const trail = new THREE.Mesh(this.trailGeo, this.trailMat);
+    root.add(trail);
+
+    // Shadowless dynamic glow light traveling along the arrow trajectory (matches Godot projectile.gd)
+    const glow = new THREE.PointLight(colorHex, 5.2, 5.5);
+    root.add(glow);
+    return { root, trail };
+  }
+
+  private spawnImpactFlash(x: number, y: number, z: number, colorHex: number, isAoE = false): void {
+    const mat = new THREE.MeshBasicMaterial({
+      color: colorHex,
+      transparent: true,
+      opacity: 0.92,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+    });
+    const mesh = new THREE.Mesh(this.flashGeo, mat);
+    mesh.position.set(x, y, z);
+    this.scene.add(mesh);
+    this.impactFlashes.push({
+      mesh,
+      mat,
+      age: 0,
+      maxAge: 0.18,
+      maxScale: isAoE ? 3.2 : 1.9,
+    });
+  }
+
+  public beginBowDraw(player: PlayerController): boolean {
+    if (this.attackCooldown > 0) return false;
+    const itemId = player.inventory.equippedWeaponId || "";
+    const def = ITEMS[itemId];
+    if (!def?.weapon?.isBow) return false;
+    if (player.inventory.countItem("wood_arrow") <= 0) {
+      player.onToast?.("Out of Arrows!");
+      return false;
+    }
+    this.bowDrawing = true;
+    this.bowCharge = 0.05;
+    return true;
+  }
+
+  public cancelBowDraw(): void {
+    this.bowDrawing = false;
+    this.bowCharge = 0;
+  }
+
+  public stepBowDraw(
+    dt: number,
+    player: PlayerController,
+    playerPos: { x: number; y: number; z: number },
+    aimOrigin: { x: number; y: number; z: number },
+    aimDir: { x: number; y: number; z: number }
+  ): boolean {
+    if (!this.bowDrawing) return false;
+    const itemId = player.inventory.equippedWeaponId || "";
+    const def = ITEMS[itemId];
+    if (!def?.weapon?.isBow) {
+      this.cancelBowDraw();
+      return false;
+    }
+    const drawSpeedMult = 1 + (player.stats.skills[SkillId.Bows].level / 100) * 0.6;
+    this.bowCharge = Math.min(1.0, this.bowCharge + dt * 0.85 * drawSpeedMult);
+    const stamDrain = 8.0 * player.stats.getSkillStaminaCostScale(SkillId.Bows) * dt;
+    player.stamina = Math.max(0, player.stamina - stamDrain);
+    if (player.stamina <= 0.1) {
+      return this.releaseBowShot(player, playerPos, aimOrigin, aimDir);
+    }
+    return false;
+  }
+
+  public releaseBowShot(
+    player: PlayerController,
+    playerPos: { x: number; y: number; z: number },
+    aimOrigin: { x: number; y: number; z: number },
+    aimDir: { x: number; y: number; z: number }
+  ): boolean {
+    if (!this.bowDrawing) return false;
+    const charge = this.bowCharge;
+    this.bowDrawing = false;
+    this.bowCharge = 0;
+
+    const itemId = player.inventory.equippedWeaponId || "";
+    const def = ITEMS[itemId];
+    if (!def?.weapon?.isBow) return false;
+    if (player.inventory.countItem("wood_arrow") <= 0) {
+      player.onToast?.("No Wood Arrows!");
+      return false;
+    }
+    player.inventory.removeItem("wood_arrow", 1);
+
+    // Matches Godot combat_component.gd release_bow_shot(): speed 30..76 m/s, grav_scale 0.35 (5.6 m/s^2)
+    const bowSpeed = 30.0 + (76.0 - 30.0) * charge;
+    const gravScale = 0.35;
+    const gravity = 16.0 * gravScale; // 5.6 m/s^2
+    const compWeight = Math.max(0.4, Math.min(1.0, charge));
+    const launch = this.resolveProjectileLaunch(playerPos, aimOrigin, aimDir, bowSpeed, gravity, compWeight);
+    const chargeFactor = Math.max(0.35, Math.min(1.3, 0.35 + charge * 0.95));
+    const dmg = Math.round(def.weapon.damage * chargeFactor * player.stats.getSkillDamageScale(SkillId.Bows));
+
+    const vel = {
+      x: launch.dir.x * bowSpeed,
+      y: launch.dir.y * bowSpeed,
+      z: launch.dir.z * bowSpeed,
+    };
+    this.spawnProjectileVisual(launch.pos, vel, gravity, dmg, def.weapon.damageType, false, 0xffc75c, false);
+    this.onProjectileSpawned?.(launch.pos, vel, gravScale, [1.0, 0.78, 0.36], 0);
+    this.audio.playSfx("bow", playerPos);
+    player.stats.gainSkillXp(SkillId.Bows, 2.0, player.status.restedSec > 0);
+    this.attackCooldown = 0.45;
+    return true;
+  }
+
+  private resolveProjectileLaunch(
+    playerPos: { x: number; y: number; z: number },
+    aimOrigin: { x: number; y: number; z: number },
+    aimDir: { x: number; y: number; z: number },
+    projSpeed: number,
+    gravity: number,
+    compWeight: number
+  ): { pos: { x: number; y: number; z: number }; dir: { x: number; y: number; z: number } } {
+    const dLen = Math.max(1e-4, Math.hypot(aimDir.x, aimDir.y, aimDir.z));
+    const dx = aimDir.x / dLen;
+    const dy = aimDir.y / dLen;
+    const dz = aimDir.z / dLen;
+
+    const spawnOrigin = { x: playerPos.x, y: playerPos.y + 1.55, z: playerPos.z };
+    const maxRange = 140;
+    let bestT = maxRange;
+
+    // 1. Check creatures along crosshair ray for crisp aim convergence
+    for (const c of this.creatures.creatures.values()) {
+      const cx = c.pos.x - aimOrigin.x;
+      const cy = c.pos.y + 0.9 * c.def.scale - aimOrigin.y;
+      const cz = c.pos.z - aimOrigin.z;
+      const proj = cx * dx + cy * dy + cz * dz;
+      if (proj < 2.0 || proj > bestT) continue;
+      const perpSq = cx * cx + cy * cy + cz * cz - proj * proj;
+      const r = 0.9 * c.def.scale;
+      if (perpSq <= r * r) bestT = proj;
+    }
+
+    // 2. Check terrain intersection along crosshair ray (coarse march)
+    const camToPlayer = Math.max(0, (spawnOrigin.x - aimOrigin.x) * dx + (spawnOrigin.y - aimOrigin.y) * dy + (spawnOrigin.z - aimOrigin.z) * dz);
+    for (let t = camToPlayer + 1.5; t < bestT; t += 2.0) {
+      const rx = aimOrigin.x + dx * t;
+      const ry = aimOrigin.y + dy * t;
+      const rz = aimOrigin.z + dz * t;
+      const gy = this.flatGroundY !== null ? this.flatGroundY : this.streamer.sampler.sampleHeightOnly(rx, rz);
+      if (ry <= gy) {
+        bestT = t;
+        break;
+      }
+    }
+
+    const targetX = aimOrigin.x + dx * bestT;
+    let targetY = aimOrigin.y + dy * bestT;
+    const targetZ = aimOrigin.z + dz * bestT;
+
+    // 3. Ballistic gravity drop compensation (exact Godot formula)
+    if (projSpeed > 0.1 && gravity > 0 && compWeight > 0) {
+      const dist = Math.max(4.0, Math.min(140.0, Math.hypot(targetX - spawnOrigin.x, targetY - spawnOrigin.y, targetZ - spawnOrigin.z)));
+      const tFlight = dist / projSpeed;
+      targetY += Math.min(0.5 * gravity * tFlight * tFlight * compWeight, dist * 0.18);
+    }
+
+    const lx = targetX - spawnOrigin.x;
+    const ly = targetY - spawnOrigin.y;
+    const lz = targetZ - spawnOrigin.z;
+    const lLen = Math.max(1e-4, Math.hypot(lx, ly, lz));
+    const dir = { x: lx / lLen, y: ly / lLen, z: lz / lLen };
+    return {
+      pos: {
+        x: spawnOrigin.x + dir.x * 0.85,
+        y: spawnOrigin.y + dir.y * 0.85,
+        z: spawnOrigin.z + dir.z * 0.85,
+      },
+      dir,
+    };
+  }
+
+  public spawnRemoteProjectileVisual(payload: {
+    o: number[];
+    v: number[];
+    g: number;
+    c: number[];
+    aoe: number;
+  }): void {
+    const colHex = new THREE.Color(payload.c?.[0] ?? 1, payload.c?.[1] ?? 0.78, payload.c?.[2] ?? 0.36).getHex();
+    this.spawnProjectileVisual(
+      { x: payload.o[0], y: payload.o[1], z: payload.o[2] },
+      { x: payload.v[0], y: payload.v[1], z: payload.v[2] },
+      16.0 * (payload.g ?? 0.35),
+      0,
+      DamageType.Pierce,
+      (payload.aoe ?? 0) > 0,
+      colHex,
+      true
+    );
+  }
+
+  private spawnProjectileVisual(
+    startPos: { x: number; y: number; z: number },
+    vel: { x: number; y: number; z: number },
+    gravity: number,
+    damage: number,
+    damageType: DamageType,
+    isFireball: boolean,
+    colorHex: number,
+    isVisualOnly: boolean
+  ): void {
+    const { root, trail } = this.buildArrowVisual(isFireball, colorHex);
+    root.position.set(startPos.x, startPos.y, startPos.z);
+    root.lookAt(startPos.x + vel.x, startPos.y + vel.y, startPos.z + vel.z);
+    if (trail) {
+      const spd = Math.hypot(vel.x, vel.y, vel.z);
+      trail.scale.z = Math.max(0.65, Math.min(1.85, spd / 32));
+    }
+    this.scene.add(root);
+
+    this.projectiles.push({
+      mesh: root,
+      trailMesh: trail,
+      pos: { ...startPos },
+      vel: { ...vel },
+      gravity,
+      damage,
+      damageType,
+      isFireball,
+      isVisualOnly,
+      colorHex,
+      ttl: 6.5,
+    });
+  }
 
   public spawnDamageNumber(
     x: number,
@@ -99,7 +441,9 @@ export class CombatSystem {
     playerPos: { x: number; y: number; z: number },
     forwardXZ: { x: number; z: number },
     secondary: boolean,
-    onOreCarveBroadcast?: (zdoId: number, vx: number, vy: number, vz: number, rCm: number) => void
+    onOreCarveBroadcast?: (zdoId: number, vx: number, vy: number, vz: number, rCm: number) => void,
+    aimOrigin?: { x: number; y: number; z: number },
+    aimDir?: { x: number; y: number; z: number }
   ): void {
     if (this.attackCooldown > 0) return;
     const itemId = player.inventory.equippedWeaponId || "unarmed";
@@ -150,9 +494,11 @@ export class CombatSystem {
         weapon.isBow ? 0.75 : 1.0,
         weapon.damage,
         weapon.damageType,
-        weapon.isBow ? 11.5 : weapon.isCrossbow ? 2.5 : 6.0,
+        weapon.isBow ? 5.6 : weapon.isCrossbow ? 2.5 : 6.0,
         itemId === "staff_of_embers",
-        weapon.skill
+        weapon.skill,
+        aimOrigin,
+        aimDir
       );
       return;
     }
@@ -422,7 +768,9 @@ export class CombatSystem {
     damageType: DamageType,
     gravity: number,
     isFireball: boolean,
-    skill: SkillId
+    skill: SkillId,
+    aimOrigin?: { x: number; y: number; z: number },
+    aimDir?: { x: number; y: number; z: number }
   ): void {
     if (skill === SkillId.Bows) {
       if (player.inventory.countItem("wood_arrow") <= 0) {
@@ -432,37 +780,23 @@ export class CombatSystem {
       player.inventory.removeItem("wood_arrow", 1);
     }
 
-    const speed = isFireball ? 24 : 32 * (0.45 + 0.55 * charge01);
-    const dmg = Math.round(baseDmg * (0.5 + 0.5 * charge01) * player.stats.getSkillDamageScale(skill));
-
-    const mesh = new THREE.Mesh(
-      isFireball ? this.fireballGeo : this.arrowGeo,
-      isFireball ? this.fireballMat : this.arrowMat
-    );
-    if (!isFireball) mesh.rotation.x = Math.PI / 2;
-
-    const startPos = {
-      x: playerPos.x + forwardXZ.x * 0.7,
-      y: playerPos.y + 1.4,
-      z: playerPos.z + forwardXZ.z * 0.7,
+    const speed = isFireball ? 28 : skill === SkillId.Crossbows ? 58 : 30 + 46 * charge01;
+    const dmg = Math.round(baseDmg * (0.35 + 0.95 * charge01) * player.stats.getSkillDamageScale(skill));
+    const launch =
+      aimOrigin && aimDir
+        ? this.resolveProjectileLaunch(playerPos, aimOrigin, aimDir, speed, gravity, 0.6)
+        : {
+            pos: { x: playerPos.x + forwardXZ.x * 0.8, y: playerPos.y + 1.5, z: playerPos.z + forwardXZ.z * 0.8 },
+            dir: { x: forwardXZ.x, y: isFireball ? 0.06 : 0.08, z: forwardXZ.z },
+          };
+    const vel = {
+      x: launch.dir.x * speed,
+      y: launch.dir.y * speed,
+      z: launch.dir.z * speed,
     };
-    mesh.position.set(startPos.x, startPos.y, startPos.z);
-    this.scene.add(mesh);
-
-    this.projectiles.push({
-      mesh,
-      pos: startPos,
-      vel: {
-        x: forwardXZ.x * speed,
-        y: isFireball ? 1.8 : 2.6,
-        z: forwardXZ.z * speed,
-      },
-      gravity,
-      damage: dmg,
-      damageType,
-      isFireball,
-      ttl: 3.5,
-    });
+    const colHex = isFireball ? 0xff6224 : 0xffc75c;
+    this.spawnProjectileVisual(launch.pos, vel, gravity, dmg, damageType, isFireball, colHex, false);
+    this.onProjectileSpawned?.(launch.pos, vel, gravity / 16.0, isFireball ? [1, 0.4, 0.14] : [1, 0.78, 0.36], isFireball ? 3.5 : 0);
     this.audio.playSfx("bow", playerPos);
     player.stats.gainSkillXp(skill, 2.0, player.status.restedSec > 0);
   }
@@ -563,7 +897,21 @@ export class CombatSystem {
       if (f.ttl <= 0) this.floatingNumbers.splice(i, 1);
     }
 
-    // Update projectiles
+    // Update impact glint flashes
+    for (let i = this.impactFlashes.length - 1; i >= 0; i--) {
+      const fl = this.impactFlashes[i];
+      fl.age += dt;
+      const t = Math.min(1, fl.age / fl.maxAge);
+      fl.mesh.scale.setScalar(1 + (fl.maxScale - 1) * t);
+      fl.mat.opacity = 0.92 * (1 - t);
+      if (fl.age >= fl.maxAge) {
+        this.scene.remove(fl.mesh);
+        fl.mat.dispose();
+        this.impactFlashes.splice(i, 1);
+      }
+    }
+
+    // Update projectiles along parabolic gravity arc + align arrow nose + luminous trail length
     for (let i = this.projectiles.length - 1; i >= 0; i--) {
       const p = this.projectiles[i];
       p.ttl -= dt;
@@ -572,83 +920,97 @@ export class CombatSystem {
       p.pos.y += p.vel.y * dt;
       p.pos.z += p.vel.z * dt;
       p.mesh.position.set(p.pos.x, p.pos.y, p.pos.z);
+      if (!p.isFireball) {
+        const spd = Math.hypot(p.vel.x, p.vel.y, p.vel.z);
+        if (spd > 0.2) {
+          p.mesh.lookAt(p.pos.x + p.vel.x, p.pos.y + p.vel.y, p.pos.z + p.vel.z);
+          if (p.trailMesh) {
+            p.trailMesh.scale.z = Math.max(0.65, Math.min(1.85, spd / 32));
+          }
+        }
+      }
 
       const isAuth = this.isAuthorityFn();
       let hitSomething = false;
-      for (const c of [...this.creatures.creatures.values()]) {
-        const radius = (p.isFireball ? 3.2 : 0.9) + c.def.scale * 0.5;
-        if (Math.hypot(c.pos.x - p.pos.x, c.pos.z - p.pos.z) <= radius && Math.abs(c.pos.y + 1 - p.pos.y) <= 2.2) {
-          const { finalDamage } = computeTypedDamage(
-            p.damage,
-            p.damageType,
-            0,
-            c.def.weaknesses,
-            c.def.resistances,
-            c.staggerTimer > 0
-          );
-          this.spawnDamageNumber(c.pos.x, c.pos.y + 1.8, c.pos.z, `${finalDamage}`, "#ffdd55");
-          if (!isAuth && this.onNetworkEnemyDamage) {
-            c.rig.playOneShot("Hit_Front");
-            const vLen = Math.max(0.01, Math.hypot(p.vel.x, p.vel.z));
-            this.onNetworkEnemyDamage(c.netId, {
-              amount: finalDamage,
-              damageType: p.damageType,
-              stagger: finalDamage * 0.4,
-              knockback: 3,
-              dirX: p.vel.x / vLen,
-              dirZ: p.vel.z / vLen,
-              isRanged: true,
-              isChop: false,
-              isPickaxe: false,
-              toolTier: 0,
-              isCrit: false,
-              sourceName: player.name,
-            });
-          } else {
-            c.hp -= finalDamage;
-            if (c.hp <= 0) {
-              this.grantCreatureLoot(c, player);
-              this.creatures.removeCreature(c.netId);
+      if (!p.isVisualOnly) {
+        for (const c of [...this.creatures.creatures.values()]) {
+          const radius = (p.isFireball ? 3.2 : 0.95) + c.def.scale * 0.55;
+          if (Math.hypot(c.pos.x - p.pos.x, c.pos.z - p.pos.z) <= radius && Math.abs(c.pos.y + 1 - p.pos.y) <= 2.2) {
+            const { finalDamage } = computeTypedDamage(
+              p.damage,
+              p.damageType,
+              0,
+              c.def.weaknesses,
+              c.def.resistances,
+              c.staggerTimer > 0
+            );
+            this.spawnDamageNumber(c.pos.x, c.pos.y + 1.8, c.pos.z, `${finalDamage}`, "#ffdd55");
+            if (!isAuth && this.onNetworkEnemyDamage) {
+              c.rig.playOneShot("Hit_Front");
+              const vLen = Math.max(0.01, Math.hypot(p.vel.x, p.vel.z));
+              this.onNetworkEnemyDamage(c.netId, {
+                amount: finalDamage,
+                damageType: p.damageType,
+                stagger: finalDamage * 0.4,
+                knockback: 3,
+                dirX: p.vel.x / vLen,
+                dirZ: p.vel.z / vLen,
+                isRanged: true,
+                isChop: false,
+                isPickaxe: false,
+                toolTier: 0,
+                isCrit: false,
+                sourceName: player.name,
+              });
+            } else {
+              c.hp -= finalDamage;
+              if (c.hp <= 0) {
+                this.grantCreatureLoot(c, player);
+                this.creatures.removeCreature(c.netId);
+              }
             }
+            hitSomething = true;
+            if (!p.isFireball) break;
           }
-          hitSomething = true;
-          if (!p.isFireball) break;
+        }
+
+        if (this.bossSystem.activeBoss) {
+          const b = this.bossSystem.activeBoss;
+          if (Math.hypot(b.pos.x - p.pos.x, b.pos.z - p.pos.z) <= b.def.scale + 1.2) {
+            this.spawnDamageNumber(b.pos.x, b.pos.y + 2.4, b.pos.z, `${p.damage}`, "#ffd166");
+            if (!isAuth && this.onNetworkEnemyDamage) {
+              b.rig.playOneShot("Hit_Front");
+              this.onNetworkEnemyDamage(b.netId, {
+                amount: p.damage,
+                damageType: p.damageType,
+                stagger: p.damage * 0.4,
+                knockback: 3,
+                dirX: 0,
+                dirZ: -1,
+                isRanged: true,
+                isChop: false,
+                isPickaxe: false,
+                toolTier: 0,
+                isCrit: false,
+                sourceName: player.name,
+              });
+            } else {
+              const res = this.bossSystem.damageBoss(p.damage);
+              if (res.killed && res.def) {
+                player.inventory.addItem(res.def.unlockDrop, 1);
+                player.inventory.addItem(res.def.trophyItem, 1);
+              }
+            }
+            hitSomething = true;
+          }
         }
       }
 
-      if (this.bossSystem.activeBoss) {
-        const b = this.bossSystem.activeBoss;
-        if (Math.hypot(b.pos.x - p.pos.x, b.pos.z - p.pos.z) <= b.def.scale + 1.2) {
-          this.spawnDamageNumber(b.pos.x, b.pos.y + 2.4, b.pos.z, `${p.damage}`, "#ffd166");
-          if (!isAuth && this.onNetworkEnemyDamage) {
-            b.rig.playOneShot("Hit_Front");
-            this.onNetworkEnemyDamage(b.netId, {
-              amount: p.damage,
-              damageType: p.damageType,
-              stagger: p.damage * 0.4,
-              knockback: 3,
-              dirX: 0,
-              dirZ: -1,
-              isRanged: true,
-              isChop: false,
-              isPickaxe: false,
-              toolTier: 0,
-              isCrit: false,
-              sourceName: player.name,
-            });
-          } else {
-            const res = this.bossSystem.damageBoss(p.damage);
-            if (res.killed && res.def) {
-              player.inventory.addItem(res.def.unlockDrop, 1);
-              player.inventory.addItem(res.def.trophyItem, 1);
-            }
-          }
-          hitSomething = true;
-        }
-      }
-
-      const [groundY] = this.streamer.sampler.sampleBiomeAndHeight(p.pos.x, p.pos.z);
+      const groundY = this.flatGroundY !== null ? this.flatGroundY : this.streamer.sampler.sampleHeightOnly(p.pos.x, p.pos.z);
       if (p.pos.y <= groundY || p.ttl <= 0 || hitSomething) {
+        if (hitSomething || p.pos.y <= groundY) {
+          this.spawnImpactFlash(p.pos.x, Math.max(p.pos.y, groundY + 0.08), p.pos.z, p.colorHex, p.isFireball);
+        }
         this.scene.remove(p.mesh);
         this.projectiles.splice(i, 1);
       }

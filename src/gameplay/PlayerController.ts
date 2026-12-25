@@ -86,6 +86,9 @@ export class PlayerController {
   private capeMesh: THREE.Mesh;
   private bubbleMesh: THREE.Mesh;
   public torchLight: THREE.PointLight;
+  private nockedArrowGroup: THREE.Group;
+  private nockedTipMat: THREE.MeshStandardMaterial;
+  private nockedArrowLight: THREE.PointLight;
   public magicShieldHp = 0;
   private lastEquipSig = "";
 
@@ -203,6 +206,31 @@ export class PlayerController {
     this.torchLight.position.set(0.32, 1.55, -0.45);
     this.torchLight.visible = false;
     this.meshGroup.add(this.torchLight);
+
+    // Nocked glowing arrow visual during Bow Draw (matches Godot player_controller.gd _update_nocked_arrow)
+    this.nockedArrowGroup = new THREE.Group();
+    this.nockedArrowGroup.visible = false;
+    const nShaft = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.018, 0.018, 0.92, 6),
+      new THREE.MeshStandardMaterial({ color: 0x946638, roughness: 0.85 })
+    );
+    nShaft.rotation.x = Math.PI / 2;
+    this.nockedArrowGroup.add(nShaft);
+    this.nockedTipMat = new THREE.MeshStandardMaterial({
+      color: 0xf2e0a6,
+      emissive: 0xffc757,
+      emissiveIntensity: 0.8,
+      roughness: 0.3,
+    });
+    const nTip = new THREE.Mesh(new THREE.ConeGeometry(0.052, 0.19, 4), this.nockedTipMat);
+    nTip.position.set(0, 0, -0.52);
+    nTip.rotation.x = -Math.PI / 2;
+    this.nockedArrowGroup.add(nTip);
+    this.nockedArrowLight = new THREE.PointLight(0xffc454, 2.2, 6);
+    this.nockedArrowLight.position.set(0, 0, -0.52);
+    this.nockedArrowGroup.add(this.nockedArrowLight);
+    this.nockedArrowGroup.position.set(0.16, 1.48, -0.42);
+    this.meshGroup.add(this.nockedArrowGroup);
 
     this.scene.add(this.meshGroup);
   }
@@ -564,6 +592,18 @@ export class PlayerController {
       void this.glbRig.equipSocket("leftHand", getGearGlbPath(sId) || "");
     }
     void this.glbRig.equipSocket("head", getGearGlbPath(hId) || "");
+  }
+
+  public updateNockedArrowVisual(active: boolean, charge01: number, aimPitch = 0): void {
+    this.nockedArrowGroup.visible = active;
+    if (!active) return;
+    const c = Math.max(0, Math.min(1, charge01));
+    // Pull back arrow smoothly as bow draws, brightening broadhead glow when >= 85% charged
+    this.nockedArrowGroup.position.set(0.36, 1.52, -0.68 + c * 0.24);
+    this.nockedArrowGroup.rotation.x = aimPitch;
+    const charged = c >= 0.85;
+    this.nockedTipMat.emissiveIntensity = 0.7 + c * (charged ? 2.6 : 1.4);
+    this.nockedArrowLight.intensity = 1.4 + c * (charged ? 4.2 : 2.2);
   }
 
   public updateVisualRig(

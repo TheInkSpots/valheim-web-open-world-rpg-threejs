@@ -513,6 +513,7 @@ class ValheimGameApp {
       this.cameraRig,
       this.audio
     );
+    this.combat.flatGroundY = this.isGmMap ? 0 : null;
     this.wireCombatNetworkHooks();
 
     this.gmArena = new GmTestArena(this.R, this.physicsWorld.world, this.gameRenderer.scene, this.building, {
@@ -745,6 +746,7 @@ class ValheimGameApp {
       this.cameraRig,
       this.audio
     );
+    this.combat.flatGroundY = this.isGmMap ? 0 : null;
     this.wireCombatNetworkHooks();
 
     const offsetAngle = (this.network.myPeerId - 1) * 1.1;
@@ -823,6 +825,9 @@ class ValheimGameApp {
     };
     this.combat.onNetworkEnemyParry = (netId, duration) => {
       this.network.requestEnemyParry(netId, duration);
+    };
+    this.combat.onProjectileSpawned = (origin, vel, gravScale, colorRgb, aoe) => {
+      this.network.broadcastProjectileSpawn(origin, vel, gravScale, colorRgb, aoe);
     };
   }
 
@@ -1058,6 +1063,10 @@ class ValheimGameApp {
         };
         const clip = clipMap[actionId];
         if (clip) rp.rig.playOneShot(clip);
+      },
+      onRemoteProjectileSpawn: (_shooterId, payload) => {
+        if (!this.started) return;
+        this.combat.spawnRemoteProjectileVisual(payload);
       },
       onEnemySnapshot: (enemies, isFullSync) => {
         if (!this.started || this.network.isWorldAuthority()) return;
@@ -1436,12 +1445,13 @@ class ValheimGameApp {
 
     if (this.hud.activeModal === "none") {
       const look = this.input.consumeLook();
+      const aimSensScale = this.combat.bowDrawing ? 0.55 : 1.0;
       const arrowYaw =
         (this.input.isDown("ArrowRight") ? 1 : 0) -
         (this.input.isDown("ArrowLeft") ? 1 : 0);
       this.cameraRig.addYawPitch(
-        look.dx * this.cameraRig.sensitivity + arrowYaw * realDt * 2.2,
-        look.dy * this.cameraRig.sensitivity
+        look.dx * this.cameraRig.sensitivity * aimSensScale + arrowYaw * realDt * 2.2 * aimSensScale,
+        look.dy * this.cameraRig.sensitivity * aimSensScale
       );
       if (look.wheel !== 0) {
         if (this.isHammerEquipped() && this.input.isDown("ShiftLeft")) {
@@ -1511,10 +1521,16 @@ class ValheimGameApp {
           (this.input.isDown("ShiftLeft") || this.input.isDown("ShiftRight")) &&
           len > 0.1 &&
           this.player.stamina > 2;
-        this.player.blocking =
-          this.input.isMouseDown(2) || this.input.isDown("KeyK");
-        if (this.input.consumeMousePressed(2) || this.input.consumePressed("KeyK")) {
-          this.player.blockStartMs = performance.now();
+        const rmbPressed = this.input.consumeMousePressed(2);
+        if (this.combat.bowDrawing && rmbPressed) {
+          this.combat.cancelBowDraw();
+          this.player.blocking = false;
+        } else {
+          this.player.blocking =
+            (!this.combat.bowDrawing && this.input.isMouseDown(2)) || this.input.isDown("KeyK");
+          if (rmbPressed || this.input.consumePressed("KeyK")) {
+            this.player.blockStartMs = performance.now();
+          }
         }
         if (this.input.consumePressed("Space")) {
           if (this.player.blocking) dodgeQueued = true;
@@ -1583,42 +1599,82 @@ class ValheimGameApp {
         : undefined;
     this.building.updateGhostVisual(isHammer && this.hud.activeModal === "none", preview);
 
+    const equippedWeaponDef = this.inventory.equippedWeaponId
+      ? ITEMS[this.inventory.equippedWeaponId]?.weapon
+      : null;
+    const isBowEquipped = Boolean(equippedWeaponDef?.isBow);
+
     if (this.hud.activeModal === "none") {
       const primaryClick = this.input.consumeMousePressed(0);
       const secondaryClick = this.input.consumeMousePressed(1);
 
-      if (primaryClick) {
-        if (isHammer && preview) {
-          this.tryPlaceBuildingPiece(preview);
-        } else {
-          const wDef = this.inventory.equippedWeaponId ? ITEMS[this.inventory.equippedWeaponId]?.weapon : null;
-          if (wDef?.isBow || wDef?.isCrossbow) {
-            this.player.playActionAnim("Bow_Shoot");
-            this.network.broadcastPlayerAction(PlayerActionId.BOW_SHOOT);
-          } else if (wDef?.isStaff) {
-            this.player.playActionAnim("Cast_Magic");
-            this.network.broadcastPlayerAction(PlayerActionId.CAST_MAGIC);
+      if (isBowEquipped && !this.player.activeShip) {
+        if (primaryClick && !this.combat.bowDrawing) {
+          this.combat.beginBowDraw(this.player);
+        }
+        if (this.combat.bowDrawing) {
+          if (this.charPhysics.swimming) {
+            this.combat.cancelBowDraw();
+          } else if (!this.input.isMouseDown(0)) {
+            if (this.combat.releaseBowShot(this.player, pos, camOrigin, camDir)) {
+              this.player.playActionAnim("Bow_Shoot");
+              this.network.broadcastPlayerAction(PlayerActionId.BOW_SHOOT);
+            }
           } else {
-            this.comboStep = (this.comboStep % 3) + 1;
-            this.player.playActionAnim(`Attack_${this.comboStep}`);
-            this.network.broadcastPlayerAction(this.comboStep as PlayerActionId);
+            this.player.yawRad = this.cameraRig.yaw;
+            if (this.combat.stepBowDraw(simDt, this.player, pos, camOrigin, camDir)) {
+              this.player.playActionAnim("Bow_Shoot");
+              this.network.broadcastPlayerAction(PlayerActionId.BOW_SHOOT);
+            }
           }
+        }
+      } else {
+        if (this.combat.bowDrawing) this.combat.cancelBowDraw();
+        if (primaryClick) {
+          if (isHammer && preview) {
+            this.tryPlaceBuildingPiece(preview);
+          } else {
+            if (equippedWeaponDef?.isCrossbow) {
+              this.player.playActionAnim("Bow_Shoot");
+              this.network.broadcastPlayerAction(PlayerActionId.BOW_SHOOT);
+            } else if (equippedWeaponDef?.isStaff) {
+              this.player.playActionAnim("Cast_Magic");
+              this.network.broadcastPlayerAction(PlayerActionId.CAST_MAGIC);
+            } else {
+              this.comboStep = (this.comboStep % 3) + 1;
+              this.player.playActionAnim(`Attack_${this.comboStep}`);
+              this.network.broadcastPlayerAction(this.comboStep as PlayerActionId);
+            }
+            this.combat.performPrimaryOrSecondaryAttack(
+              this.player,
+              pos,
+              fwdXZ,
+              false,
+              undefined,
+              camOrigin,
+              camDir
+            );
+          }
+        } else if (secondaryClick) {
+          this.player.playActionAnim("Attack_Heavy");
+          this.network.broadcastPlayerAction(PlayerActionId.ATTACK_HEAVY);
           this.combat.performPrimaryOrSecondaryAttack(
             this.player,
             pos,
             fwdXZ,
-            false
+            true,
+            undefined,
+            camOrigin,
+            camDir
           );
         }
-      } else if (secondaryClick) {
-        this.player.playActionAnim("Attack_Heavy");
-        this.network.broadcastPlayerAction(PlayerActionId.ATTACK_HEAVY);
-        this.combat.performPrimaryOrSecondaryAttack(this.player, pos, fwdXZ, true);
       }
 
       if (isHammer && (this.input.consumeMousePressed(2) || this.input.consumePressed("KeyX"))) {
         this.tryDismantleNearestPiece(pos);
       }
+    } else if (this.combat.bowDrawing) {
+      this.combat.cancelBowDraw();
     }
 
     // Interact [E] Check (throttled to 10Hz to avoid 60Hz world scanning allocations)
@@ -1760,8 +1816,10 @@ class ValheimGameApp {
       realDt,
       interpPos,
       Math.hypot(this.charPhysics.velocity.x, this.charPhysics.velocity.z),
-      { swimming: this.charPhysics.swimming, sprinting, sneaking }
+      { swimming: this.charPhysics.swimming, sprinting, sneaking, bowAiming: this.combat.bowDrawing }
     );
+    this.player.updateNockedArrowVisual(this.combat.bowDrawing, this.combat.bowCharge, this.cameraRig.pitch);
+    this.hud.updateBowCrosshair(this.combat.bowDrawing, this.combat.bowCharge);
     this.building.syncVisuals(realDt);
 
     // Footstep SFX
@@ -1793,7 +1851,10 @@ class ValheimGameApp {
       this.streamer.update(interpPos.x, interpPos.z, this.worldTime, this.stormIntensity);
       this.terrainEditor.update();
     }
-    this.cameraRig.update(realDt, interpPos);
+    this.cameraRig.update(realDt, interpPos, {
+      aiming: this.combat.bowDrawing,
+      charge01: this.combat.bowCharge,
+    });
 
     this.gameRenderer.updateAtmosphere(interpPos, {
       timeOfDay01: dayProgress,
@@ -1814,6 +1875,7 @@ class ValheimGameApp {
     if (sprinting) stateFlags |= PlayerStateFlag.SPRINTING;
     if (sneaking) stateFlags |= PlayerStateFlag.CROUCHING;
     if (this.player.blocking) stateFlags |= PlayerStateFlag.BLOCKING;
+    if (this.combat.bowDrawing) stateFlags |= PlayerStateFlag.BOW_DRAWN;
     if (this.charPhysics.swimming) stateFlags |= PlayerStateFlag.SWIMMING;
     if (this.player.activeShip) stateFlags |= PlayerStateFlag.ON_SHIP;
     if (this.player.hp <= 0) stateFlags |= PlayerStateFlag.DEAD;

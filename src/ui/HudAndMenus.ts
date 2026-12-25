@@ -139,6 +139,9 @@ export class HudAndMenus {
   private bossNameEl!: HTMLDivElement;
   private bossFillEl!: HTMLDivElement;
   private sailHudEl!: HTMLDivElement;
+  private reticleWrapEl!: HTMLDivElement;
+  private bowBarWrapEl!: HTMLDivElement;
+  private bowBarFillEl!: HTMLDivElement;
   private toastFeedEl!: HTMLDivElement;
   private floatingLayerEl!: HTMLDivElement;
   private smokeVignetteEl!: HTMLDivElement;
@@ -289,7 +292,15 @@ export class HudAndMenus {
           </div>
         </div>
       </div>
-      <div class="center-reticle"></div>
+      <div id="reticle-wrap" style="position:fixed;left:50%;top:50%;transform:translate(-50%,-50%);pointer-events:none;z-index:12">
+        <div id="ret-l" style="position:absolute;top:-1px;left:-11px;width:7px;height:2px;background:rgba(255,244,214,0.9);box-shadow:0 0 3px #000"></div>
+        <div id="ret-r" style="position:absolute;top:-1px;left:4px;width:7px;height:2px;background:rgba(255,244,214,0.9);box-shadow:0 0 3px #000"></div>
+        <div id="ret-t" style="position:absolute;left:-1px;top:-11px;width:2px;height:7px;background:rgba(255,244,214,0.9);box-shadow:0 0 3px #000"></div>
+        <div id="ret-b" style="position:absolute;left:-1px;top:4px;width:2px;height:7px;background:rgba(255,244,214,0.9);box-shadow:0 0 3px #000"></div>
+        <div id="bow-bar-wrap" class="hidden" style="position:absolute;left:-32px;top:22px;width:64px;height:6px;background:rgba(12,10,8,0.85);border:1px solid #a88743;border-radius:3px;overflow:hidden">
+          <div id="bow-bar-fill" style="height:100%;width:0%;background:linear-gradient(90deg,#e6a832,#fff199)"></div>
+        </div>
+      </div>
       <div class="interact-prompt hidden" id="interact-prompt"></div>
       <div class="sail-hud hidden" id="sail-hud"></div>
       <div class="chat-box" id="chat-box">
@@ -341,6 +352,9 @@ export class HudAndMenus {
     this.bossNameEl = this.hudEl.querySelector("#boss-name")!;
     this.bossFillEl = this.hudEl.querySelector("#boss-fill")!;
     this.sailHudEl = this.hudEl.querySelector("#sail-hud")!;
+    this.reticleWrapEl = this.hudEl.querySelector("#reticle-wrap")!;
+    this.bowBarWrapEl = this.hudEl.querySelector("#bow-bar-wrap")!;
+    this.bowBarFillEl = this.hudEl.querySelector("#bow-bar-fill")!;
     this.toastFeedEl = this.hudEl.querySelector("#toast-feed")!;
     this.floatingLayerEl = this.hudEl.querySelector("#floating-labels")!;
     this.minimapCanvas = this.hudEl.querySelector("#minimap-canvas")!;
@@ -410,6 +424,26 @@ export class HudAndMenus {
       .replace(/</g, "&lt;")
       .replace(/>/g, "&gt;")
       .replace(/"/g, "&quot;");
+  }
+
+  public updateBowCrosshair(active: boolean, charge01: number): void {
+    const c = Math.max(0, Math.min(1, charge01));
+    this.bowBarWrapEl.classList.toggle("hidden", !active);
+    if (active) {
+      this.bowBarFillEl.style.width = `${Math.round(c * 100)}%`;
+      this.bowBarFillEl.style.background =
+        c >= 0.85 ? "linear-gradient(90deg,#ffcf40,#ffffff)" : "linear-gradient(90deg,#d99226,#ffe07d)";
+    }
+    const gap = active ? 11 - c * 9.5 : 4;
+    const l = this.reticleWrapEl.querySelector("#ret-l") as HTMLDivElement | null;
+    const r = this.reticleWrapEl.querySelector("#ret-r") as HTMLDivElement | null;
+    const t = this.reticleWrapEl.querySelector("#ret-t") as HTMLDivElement | null;
+    const b = this.reticleWrapEl.querySelector("#ret-b") as HTMLDivElement | null;
+    const col = active && c >= 0.85 ? "#ffe566" : "rgba(255,244,214,0.9)";
+    if (l) { l.style.left = `${-(gap + 7)}px`; l.style.background = col; }
+    if (r) { r.style.left = `${gap}px`; r.style.background = col; }
+    if (t) { t.style.top = `${-(gap + 7)}px`; t.style.background = col; }
+    if (b) { b.style.top = `${gap}px`; b.style.background = col; }
   }
 
   public addToast(text: string): void {

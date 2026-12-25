@@ -220,6 +220,10 @@ export class AnimatedCharacterRig {
     this.pendingEquip.clear();
   }
 
+  public getSocket(socketName: SocketName): THREE.Group | undefined {
+    return this.sockets.get(socketName);
+  }
+
   public async equipSocket(socketName: SocketName, glbPath: string): Promise<void> {
     if (!this.loaded) {
       this.pendingEquip.set(socketName, glbPath);
